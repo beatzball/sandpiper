@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use sandpiper_policy::Policy;
 use sandpiper_proto::{
     DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame, write_frame,
 };
@@ -82,6 +83,9 @@ pub struct Config {
     pub idle: Duration,
     pub max: Duration,
     pub exec_max: Duration,
+    /// The top layer of every machine's policy (§7.1).
+    #[expect(dead_code, reason = "Manager::create reads it from M2 part 1 task 4")]
+    pub pool: Policy,
 }
 
 /// An error with the HTTP status it maps to.

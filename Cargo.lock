@@ -421,6 +421,7 @@ dependencies = [
  "base64",
  "libc",
  "rusqlite",
+ "sandpiper-policy",
  "sandpiper-proto",
  "serde",
  "serde_json",

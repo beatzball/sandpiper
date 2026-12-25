@@ -161,3 +161,96 @@ pub struct TimeLayer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_max_ms: Option<u64>,
 }
+
+/// A complete policy as a layer that gives every field, so that [`check`]
+/// can compare it with a parent, such as a pool file with the host ceiling.
+impl From<&Policy> for Layer {
+    fn from(policy: &Policy) -> Self {
+        // Taken apart field by field, so a new field fails to compile here
+        // until it is carried over.
+        let Policy {
+            fs: Fs { read, write, deny },
+            net:
+                Net {
+                    egress,
+                    allow,
+                    expose,
+                },
+            secrets,
+            resources:
+                Resources {
+                    cpus,
+                    memory_mb,
+                    disk_mb,
+                    pids,
+                },
+            time:
+                Time {
+                    idle_ms,
+                    max_ms,
+                    exec_max_ms,
+                },
+        } = policy.clone();
+        Layer {
+            fs: Some(FsLayer {
+                read: Some(read),
+                write: Some(write),
+                deny: Some(deny),
+            }),
+            net: Some(NetLayer {
+                egress: Some(egress),
+                allow: Some(allow),
+                expose: Some(expose),
+            }),
+            secrets: Some(secrets),
+            resources: Some(ResourcesLayer {
+                cpus: Some(cpus),
+                memory_mb: Some(memory_mb),
+                disk_mb: Some(disk_mb),
+                pids: Some(pids),
+            }),
+            time: Some(TimeLayer {
+                idle_ms: Some(idle_ms),
+                max_ms: Some(max_ms),
+                exec_max_ms: Some(exec_max_ms),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A policy as a layer serialises to the same JSON, so every field is
+    /// given and none changed, and it narrows the policy it came from.
+    #[test]
+    fn a_policy_as_a_layer_gives_every_field_unchanged() {
+        let policy = Policy::parse(
+            &json!({
+                "fs": { "read": ["/"], "write": ["/tmp"], "deny": ["/tmp/keys"] },
+                "net": {
+                    "egress": "allowlist",
+                    "allow": [
+                        { "host": "*.x.com", "methods": ["GET"], "pathPrefix": "/v1" },
+                        { "host": "api.y.org", "port": 8443 }
+                    ],
+                    "expose": true
+                },
+                "secrets": ["g1"],
+                "resources": { "cpus": 2, "memoryMb": 1024, "diskMb": 4096, "pids": 256 },
+                "time": { "idleMs": 600000, "maxMs": 3600000, "execMaxMs": 300000 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let layer = Layer::from(&policy);
+        assert_eq!(
+            serde_json::to_value(&layer).unwrap(),
+            serde_json::to_value(&policy).unwrap()
+        );
+        assert_eq!(check(&layer, &policy), Ok(()));
+    }
+}
