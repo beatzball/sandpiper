@@ -20,10 +20,24 @@ use crate::view::View;
 pub const WORKLOAD_UID: u32 = 1000;
 pub const WORKLOAD_GID: u32 = 1000;
 
+/// The guest kernel's own socket families for TSI (transparent socket
+/// impersonation), from libkrunfw's patch
+/// `0011-Transparent-Socket-Impersonation-implementation.patch`. libc does
+/// not name them. A TSI socket holds a real internet socket and a vsock
+/// socket inside the kernel.
+const AF_TSI: libc::c_int = 46;
+const AF_TSI6: libc::c_int = 47;
+const AF_TSIU: libc::c_int = 48;
+
 /// The workload filter.
 ///
 /// - `socket(AF_VSOCK, …)` fails with `EAFNOSUPPORT`: vsock is the host
 ///   channel, reserved for the agent;
+/// - `socket` with a TSI family ([`AF_TSI`], [`AF_TSI6`], [`AF_TSIU`])
+///   fails with `EACCES`, in every exec. A TSI socket opens an internet
+///   socket and a vsock socket inside the kernel, so it would go around
+///   the vsock rule above and the `no_net` rule below. Sandpiper turns TSI
+///   off, so nothing needs these families;
 /// - `io_uring_setup` fails with `ENOSYS`, because io_uring can open sockets
 ///   without passing through the `socket` syscall;
 /// - no namespaces: a user namespace would hand a workload capabilities
@@ -47,6 +61,9 @@ pub fn workload_filter(no_net: bool) -> Vec<libc::sock_filter> {
             libc::AF_VSOCK as u32,
             errno(libc::EAFNOSUPPORT),
         )
+        .deny_arg0_eq(libc::SYS_socket, AF_TSI as u32, errno(libc::EACCES))
+        .deny_arg0_eq(libc::SYS_socket, AF_TSI6 as u32, errno(libc::EACCES))
+        .deny_arg0_eq(libc::SYS_socket, AF_TSIU as u32, errno(libc::EACCES))
         .deny(libc::SYS_io_uring_setup, errno(libc::ENOSYS))
         .deny_namespaces()
         .deny(libc::SYS_ptrace, errno(libc::EPERM))
@@ -96,16 +113,20 @@ pub fn probe(what: &str) -> i32 {
                 }
                 fd < 0
             }
-            "inet" => {
-                let v4 = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-                let v6 = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
-                for fd in [v4, v6] {
-                    if fd >= 0 {
-                        libc::close(fd);
-                    }
+            "inet" => [
+                (libc::AF_INET, libc::SOCK_STREAM),
+                (libc::AF_INET6, libc::SOCK_DGRAM),
+                (AF_TSI, libc::SOCK_STREAM),
+                (AF_TSI6, libc::SOCK_DGRAM),
+            ]
+            .into_iter()
+            .all(|(family, kind)| {
+                let fd = libc::socket(family, kind, 0);
+                if fd >= 0 {
+                    libc::close(fd);
                 }
-                v4 < 0 && v6 < 0
-            }
+                fd < 0
+            }),
             "io_uring" => {
                 let mut params = [0u8; 120]; // struct io_uring_params
                 let fd = libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr());
@@ -268,5 +289,17 @@ mod tests {
         assert_eq!(socket(false, libc::AF_UNIX), RET_ALLOW);
         // The other walls still hold.
         assert_eq!(socket(true, libc::AF_VSOCK), errno(libc::EAFNOSUPPORT));
+    }
+
+    #[test]
+    fn tsi_families_are_refused_in_every_exec() {
+        for no_net in [false, true] {
+            let f = workload_filter(no_net);
+            let socket = |family: i32| simulate(&f, None, libc::SYS_socket, family as u64);
+            for family in [AF_TSI, AF_TSI6, AF_TSIU] {
+                assert_eq!(socket(family), errno(libc::EACCES), "family {family}");
+            }
+            assert_eq!(socket(libc::AF_UNIX), RET_ALLOW);
+        }
     }
 }
