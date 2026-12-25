@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use sandpiper_policy::{Egress, Layer, LayerName, Policy, Resources};
+use sandpiper_policy::{Egress, Fs, Layer, LayerName, Policy, Resources, under};
 use sandpiper_proto::{
     Confine, DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame,
     write_frame,
@@ -124,6 +124,9 @@ struct Machine {
     created_ms: u64,
     /// The resolved policy (§7.1): its resources and time limits apply.
     policy: Policy,
+    /// The `fs` of pool and template, which no workload wrote. It tops
+    /// every exec's `fs_chain`.
+    template_fs: Fs,
     child: Mutex<Child>,
     /// Closing it tells the VMM's supervisor to kill the machine.
     lifeline: Mutex<Option<io::PipeWriter>>,
@@ -157,11 +160,6 @@ impl Machine {
 
     fn max(&self) -> Duration {
         Duration::from_millis(self.policy.time.max_ms)
-    }
-
-    /// The longest an exec may run, and its timeout when it gives none.
-    fn exec_max(&self) -> Duration {
-        Duration::from_millis(self.policy.time.exec_max_ms)
     }
 
     fn info(&self) -> serde_json::Value {
@@ -262,7 +260,8 @@ pub struct ExecArgs {
     pub env: Vec<(String, String)>,
     pub cwd: Option<String>,
     pub stdin: Vec<u8>,
-    pub timeout: Option<Duration>,
+    /// The exec layer of its policy (§7.1), which holds its timeout.
+    pub policy: Layer,
 }
 
 impl ExecArgs {
@@ -387,7 +386,10 @@ impl Manager {
         let image = self.template_image(&req.template)?;
         let template = policy::template_layer(&self.cfg.state, &req.template)?;
         let image_bytes = fs::metadata(&image)?.len();
-        let policy = resolve_policy(&self.cfg.pool, &template, &req.policy, image_bytes)?;
+        let MachinePolicy {
+            policy,
+            template_fs,
+        } = resolve_policy(&self.cfg.pool, &template, &req.policy, image_bytes)?;
         let slot = self.alloc_slot()?;
         let uid = self.cfg.sandbox.then_some(UID_BASE + slot);
         let id = ids::new_id("m");
@@ -420,6 +422,7 @@ impl Manager {
             created: started,
             created_ms: now_ms(),
             policy,
+            template_fs,
             child: Mutex::new(child),
             lifeline: Mutex::new(Some(lifeline)),
             cgroup,
@@ -573,9 +576,10 @@ impl Manager {
                 env: Vec::new(),
                 cwd: None,
                 timeout_ms: Some(PROBE_TIMEOUT.as_millis() as u64 / 2),
-                // Until the machine's policy gives its pids limit for
-                // `Confine::wall_probe`: what an M1 exec could do.
-                confine: Confine::permissive(),
+                // Never the machine's own: the probe must reach the network
+                // wall it tests and read what it inspects, whatever the
+                // machine's `fs` says.
+                confine: Confine::wall_probe(m.policy.resources.pids),
             }),
         )?;
         write_frame(&mut conn, &Frame::Stdin(Vec::new()))?;
@@ -799,9 +803,10 @@ impl Manager {
         }))
     }
 
-    /// Record the start of an exec and return its ID and the sequence
-    /// number of its first event. The exec itself runs in [`Self::run_exec`].
-    pub fn begin_exec(&self, id: &str, args: &ExecArgs) -> Result<(String, u64)> {
+    /// Resolve an exec's policy, record its start, and return its ID, the
+    /// sequence number of its first event and its plan. The exec itself
+    /// runs in [`Self::run_exec`].
+    pub fn begin_exec(&self, id: &str, args: &ExecArgs) -> Result<(String, u64, ExecPlan)> {
         if args.cmd.is_empty() {
             return Err(Error::new(400, "cmd must not be empty"));
         }
@@ -816,17 +821,7 @@ impl Manager {
         }
         let not_running = || Error::new(404, format!("no running machine {id}"));
         let m = self.lookup(id).ok_or_else(not_running)?;
-        if let Some(t) = args.timeout
-            && (t.is_zero() || t > m.exec_max())
-        {
-            return Err(Error::new(
-                400,
-                format!(
-                    "timeoutMs must be positive and at most {}",
-                    m.exec_max().as_millis()
-                ),
-            ));
-        }
+        let plan = resolve_exec(&m.template_fs, &m.policy, &args.policy, args.cwd.as_deref())?;
         // Under the state lock: a destroy either sees this exec as busy and
         // waits for its end, or this sees the machine stopping.
         let state = m.state.lock().expect("state lock");
@@ -848,11 +843,15 @@ impl Manager {
         *m.active.lock().expect("active lock") = Some(exec.clone());
         drop(state);
         *m.last_active.lock().expect("lock") = Instant::now();
-        match self
-            .log
-            .append(id, "exec.started", json!({"exec": exec, "cmd": args.cmd}))
-        {
-            Ok(e) => Ok((exec, e.seq)),
+        let started = json!({
+            "exec": exec,
+            "cmd": args.cmd,
+            "fs": plan.policy.fs,
+            "pids": plan.policy.resources.pids,
+            "noNet": plan.confine.no_net,
+        });
+        match self.log.append(id, "exec.started", started) {
+            Ok(e) => Ok((exec, e.seq, plan)),
             Err(e) => {
                 *m.active.lock().expect("active lock") = None;
                 m.busy.store(false, Ordering::SeqCst);
@@ -864,14 +863,14 @@ impl Manager {
     /// Run an exec that [`Self::begin_exec`] recorded. Its output and
     /// result go to the event log; this returns when it has ended. Always
     /// records an end (`exec.exited`, `exec.timedout` or `exec.failed`).
-    pub fn run_exec(&self, id: &str, exec: &str, args: ExecArgs) {
+    pub fn run_exec(&self, id: &str, exec: &str, args: ExecArgs, plan: ExecPlan) {
         // Gone already: its destroy recorded this exec's end.
         let Some(m) = self.lookup(id) else {
             return;
         };
-        let timeout = args.timeout.unwrap_or(m.exec_max());
+        let timeout = plan.timeout();
         let timed_out = Arc::new(AtomicBool::new(false));
-        let result = self.exchange(&m, exec, args, timeout, &timed_out);
+        let result = self.exchange(&m, exec, args, plan.confine, timeout, &timed_out);
         let stopping = m.state() == State::Stopping;
         let backstop = timed_out.load(Ordering::SeqCst);
         let timed_out_event = || {
@@ -932,6 +931,7 @@ impl Manager {
         m: &Machine,
         exec: &str,
         args: ExecArgs,
+        confine: Confine,
         timeout: Duration,
         timed_out: &Arc<AtomicBool>,
     ) -> std::result::Result<Ended, Failure> {
@@ -969,9 +969,7 @@ impl Manager {
                 env: args.env,
                 cwd: args.cwd,
                 timeout_ms: Some(timeout.as_millis() as u64),
-                // Until the exec policy layer builds one from the machine's
-                // and the exec's policy: what an M1 exec could do.
-                confine: Confine::permissive(),
+                confine,
             }),
         )
         .map_err(Failure::Other)?;
@@ -1297,6 +1295,15 @@ impl Manager {
     }
 }
 
+/// A machine's policy, resolved at create (§7.1).
+#[derive(Debug)]
+struct MachinePolicy {
+    /// Pool, template and machine.
+    policy: Policy,
+    /// The `fs` of pool and template alone, which no workload wrote.
+    template_fs: Fs,
+}
+
 /// Resolves a machine's policy, pool → template → machine (§7.1), then
 /// refuses what this host cannot honour yet. `image_bytes` is the size of
 /// the template image, which must fit in `resources.diskMb` (D11).
@@ -1305,13 +1312,13 @@ fn resolve_policy(
     template: &Layer,
     machine: &Layer,
     image_bytes: u64,
-) -> Result<Policy> {
-    let layers = [
-        (LayerName::Template, template),
-        (LayerName::Machine, machine),
-    ];
-    let policy =
-        sandpiper_policy::resolve(pool, &layers).map_err(|e| Error::new(400, e.to_string()))?;
+) -> Result<MachinePolicy> {
+    let resolve = |top: &Policy, layer: (LayerName, &Layer)| {
+        sandpiper_policy::resolve(top, &[layer]).map_err(|e| Error::new(400, e.to_string()))
+    };
+    // In two steps, the same as one, to keep the template result.
+    let templated = resolve(pool, (LayerName::Template, template))?;
+    let policy = resolve(&templated, (LayerName::Machine, machine))?;
     // `net.expose: true` cannot get here: the pool says `false`.
     if policy.net.egress == Egress::Allowlist {
         return Err(Error::new(501, "egress allowlists arrive in M2 part 2"));
@@ -1329,7 +1336,73 @@ fn resolve_policy(
             ),
         ));
     }
-    Ok(policy)
+    Ok(MachinePolicy {
+        policy,
+        template_fs: templated.fs,
+    })
+}
+
+/// What one exec runs under (§7.1, §7.2).
+#[derive(Debug)]
+pub struct ExecPlan {
+    /// The machine's policy, narrowed by the exec layer.
+    policy: Policy,
+    /// What the guest applies, built from `policy` and the levels above it.
+    confine: Confine,
+}
+
+impl ExecPlan {
+    /// The exec's timeout: its resolved `time.execMaxMs`.
+    fn timeout(&self) -> Duration {
+        Duration::from_millis(self.policy.time.exec_max_ms)
+    }
+}
+
+/// Resolves an exec layer against its machine's policy (§7.1) and builds
+/// the guest's `Confine` from the result. A widening layer, or a `cwd`
+/// outside the exec's `fs`, is refused with 400.
+fn resolve_exec(
+    template_fs: &Fs,
+    machine: &Policy,
+    exec: &Layer,
+    cwd: Option<&str>,
+) -> Result<ExecPlan> {
+    let policy = sandpiper_policy::resolve(machine, &[(LayerName::Exec, exec)])
+        .map_err(|e| Error::new(400, e.to_string()))?;
+    if let Some(cwd) = cwd
+        && !policy
+            .fs
+            .read
+            .iter()
+            .chain(&policy.fs.write)
+            .any(|p| under(cwd, p))
+    {
+        return Err(Error::new(
+            400,
+            format!("cwd {cwd:?} is not under an fs.read or fs.write prefix of the exec's policy"),
+        ));
+    }
+    let confine = Confine {
+        // Top first. The template level holds what no workload wrote.
+        fs_chain: [template_fs, &machine.fs, &policy.fs]
+            .into_iter()
+            .map(confine_fs)
+            .collect(),
+        pids_machine: machine.resources.pids,
+        pids_exec: policy.resources.pids,
+        // Only when the exec is narrower than its machine (D3): the guest
+        // then refuses internet sockets, loopback included.
+        no_net: policy.net.egress == Egress::None && machine.net.egress == Egress::Allowlist,
+    };
+    Ok(ExecPlan { policy, confine })
+}
+
+fn confine_fs(fs: &Fs) -> sandpiper_proto::Fs {
+    sandpiper_proto::Fs {
+        read: fs.read.clone(),
+        write: fs.write.clone(),
+        deny: fs.deny.clone(),
+    }
 }
 
 /// How an exchange ended, short of an error.
@@ -1579,7 +1652,7 @@ mod tests {
         Layer::parse(&v.to_string()).unwrap()
     }
 
-    fn refused(r: Result<Policy>, status: u16) -> String {
+    fn refused<T: std::fmt::Debug>(r: Result<T>, status: u16) -> String {
         let e = r.expect_err("should be refused");
         assert_eq!(e.status, status, "{}", e.message);
         e.message
@@ -1589,8 +1662,9 @@ mod tests {
     /// behaviour.
     #[test]
     fn no_layers_give_the_pool() {
-        let p = resolve_policy(&pool(), &Layer::default(), &Layer::default(), 256 * MIB);
-        assert_eq!(p.unwrap(), pool());
+        let p = resolve_policy(&pool(), &Layer::default(), &Layer::default(), 256 * MIB).unwrap();
+        assert_eq!(p.policy, pool());
+        assert_eq!(p.template_fs, pool().fs);
     }
 
     #[test]
@@ -1602,9 +1676,10 @@ mod tests {
         let mut want = pool();
         want.fs.write = vec!["/work".into()];
         want.resources.cpus = 1;
+        assert_eq!(p.template_fs, want.fs);
         want.resources.memory_mb = 256;
         want.time.idle_ms = 1500;
-        assert_eq!(p, want);
+        assert_eq!(p.policy, want);
     }
 
     #[test]
@@ -1671,6 +1746,122 @@ mod tests {
         assert!(e.contains("257 MiB"), "{e}");
     }
 
+    /// A machine made on the pool from a template layer and a machine layer.
+    fn machine(template: Value, machine: Value) -> MachinePolicy {
+        resolve_policy(&pool(), &layer(template), &layer(machine), 256 * MIB).unwrap()
+    }
+
+    fn exec_plan(m: &MachinePolicy, exec: Value, cwd: Option<&str>) -> Result<ExecPlan> {
+        resolve_exec(&m.template_fs, &m.policy, &layer(exec), cwd)
+    }
+
+    fn fs(read: &[&str], write: &[&str], deny: &[&str]) -> sandpiper_proto::Fs {
+        let list = |l: &[&str]| l.iter().map(|p| p.to_string()).collect();
+        sandpiper_proto::Fs {
+            read: list(read),
+            write: list(write),
+            deny: list(deny),
+        }
+    }
+
+    #[test]
+    fn a_good_exec_layer_gives_the_expected_confine() {
+        let m = machine(
+            json!({ "fs": { "deny": ["/etc/shadow"] } }),
+            json!({ "fs": { "write": ["/work"] }, "resources": { "pids": 256 } }),
+        );
+        let exec = json!({
+            "fs": { "read": ["/usr", "/work"], "write": ["/work/out"] },
+            "resources": { "pids": 64 },
+            "time": { "execMaxMs": 500 }
+        });
+        let plan = exec_plan(&m, exec, Some("/work/out")).unwrap();
+        assert_eq!(
+            plan.confine,
+            Confine {
+                // Top first: pool and template, then machine, then exec.
+                fs_chain: vec![
+                    fs(&["/"], &["/tmp", "/work"], &["/etc/shadow"]),
+                    fs(&["/"], &["/work"], &["/etc/shadow"]),
+                    fs(&["/usr", "/work"], &["/work/out"], &["/etc/shadow"]),
+                ],
+                pids_machine: 256,
+                pids_exec: 64,
+                no_net: false,
+            }
+        );
+        assert_eq!(plan.timeout(), Duration::from_millis(500));
+    }
+
+    /// An exec with no layer runs under the machine's policy, which with no
+    /// layers at all keeps what an M1 exec could do.
+    #[test]
+    fn no_exec_layer_gives_the_machine_policy() {
+        let plan = exec_plan(&machine(json!({}), json!({})), json!({}), None).unwrap();
+        assert_eq!(
+            plan.confine.fs_chain,
+            vec![fs(&["/"], &["/tmp", "/work"], &[]); 3]
+        );
+        assert_eq!(plan.confine.pids_machine, 1024);
+        assert_eq!(plan.confine.pids_exec, 1024);
+        assert!(!plan.confine.no_net);
+        assert_eq!(plan.timeout(), Duration::from_millis(3600000));
+    }
+
+    #[test]
+    fn a_widening_exec_layer_is_refused_with_400_naming_the_layer() {
+        let m = machine(json!({}), json!({ "fs": { "write": ["/work"] } }));
+        for (exec, field) in [
+            (json!({ "fs": { "write": ["/tmp"] } }), "fs.write[0]"),
+            (json!({ "resources": { "pids": 2048 } }), "resources.pids"),
+            (
+                json!({ "time": { "execMaxMs": 3600001 } }),
+                "time.execMaxMs",
+            ),
+        ] {
+            let e = refused(exec_plan(&m, exec, None), 400);
+            assert!(
+                e.starts_with(&format!("exec layer widens {field}: ")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cwd_outside_the_exec_view_is_refused_with_400() {
+        let m = machine(json!({}), json!({}));
+        let exec = json!({ "fs": { "read": ["/usr"], "write": ["/work"] } });
+        assert!(exec_plan(&m, exec.clone(), None).is_ok());
+        for cwd in ["/usr", "/usr/lib", "/work", "/work/a/b"] {
+            assert!(exec_plan(&m, exec.clone(), Some(cwd)).is_ok(), "{cwd}");
+        }
+        for cwd in ["/", "/tmp", "/workshop", "/etc"] {
+            let e = refused(exec_plan(&m, exec.clone(), Some(cwd)), 400);
+            assert!(e.contains(&format!("cwd {cwd:?}")), "{e}");
+        }
+    }
+
+    /// `no_net` is set only when the exec narrows egress below the
+    /// machine's (D3), so loopback keeps working otherwise.
+    #[test]
+    fn no_net_is_set_only_when_the_exec_narrows_egress() {
+        let m = machine(json!({}), json!({}));
+        let plan = exec_plan(&m, json!({ "net": { "egress": "none" } }), None).unwrap();
+        assert!(!plan.confine.no_net, "none on a none machine");
+        // An allowlist machine, which create refuses until M2 part 2.
+        let mut allowlist = m.policy.clone();
+        allowlist.net.egress = Egress::Allowlist;
+        let no_net = |exec: Value| {
+            resolve_exec(&m.template_fs, &allowlist, &layer(exec), None)
+                .unwrap()
+                .confine
+                .no_net
+        };
+        assert!(!no_net(json!({})));
+        assert!(!no_net(json!({ "net": { "egress": "allowlist" } })));
+        assert!(no_net(json!({ "net": { "egress": "none" } })));
+    }
+
     #[test]
     fn output_buffer_cuts_at_the_cap_and_fills_pieces() {
         let mut b = OutputBuffer::new("exec.stdout");
@@ -1697,7 +1888,7 @@ mod tests {
             env: vec![("K".into(), "vv".into())],
             cwd: Some("/w".into()),
             stdin: vec![0; 100],
-            timeout: None,
+            policy: Layer::default(),
         };
         assert_eq!(a.request_size(), r#"[["ab","c"],[["K","vv"]],"/w"]"#.len());
         let many = ExecArgs {
