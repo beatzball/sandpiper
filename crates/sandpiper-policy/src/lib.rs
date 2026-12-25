@@ -12,13 +12,16 @@
 //! shape of the pool layer.
 //!
 //! [`Layer::parse`] and [`Policy::parse`] read JSON, then normalise and check
-//! every value, so that later steps only ever compare clean values. This
-//! crate does no I/O.
+//! every value, so that later steps only ever compare clean values.
+//! [`resolve`] then checks each layer against the result so far and applies
+//! it (§7.1). This crate does no I/O.
 
 use serde::{Deserialize, Serialize};
 
+mod narrow;
 mod parse;
 
+pub use narrow::{Error, LayerName, Widening, check, check_fs, host_under, resolve, under};
 pub use parse::ParseError;
 
 /// A complete policy: every field is given (§7).
