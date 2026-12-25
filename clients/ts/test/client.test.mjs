@@ -556,3 +556,68 @@ test('exec maxRetries limits the resume and is checked before HTTP', async () =>
   });
   assert.deepEqual(requests, ['POST', 'GET', 'GET']);
 });
+
+// ---- Policy layers (§7, §7.1) ----
+
+const policy = {
+  fs: { read: ['/'], write: ['/tmp', '/work'], deny: [] },
+  net: { egress: 'none', allow: [{ host: '*.example.com', port: 443, methods: ['GET'], pathPrefix: '/v1' }], expose: false },
+  secrets: [],
+  resources: { cpus: 2, memoryMb: 1024, diskMb: 4096, pids: 1024 },
+  time: { idleMs: 600000, maxMs: 3600000, execMaxMs: 300000 },
+};
+
+test('createMachine sends its policy layer and returns the resolved policy', async () => {
+  const options = { template: 'node', policy: { fs: { write: ['/work'] }, resources: { cpus: 1 }, time: { maxMs: 60000 } } };
+  await withServer(async (req, res) => {
+    assert.deepEqual(await json(req), options);
+    res.writeHead(201).end(JSON.stringify({ ...info, policy }));
+  }, async client => {
+    assert.deepEqual((await client.createMachine(options)).info, { ...info, policy });
+  });
+});
+
+test('exec sends its policy layer next to timeoutMs', async () => {
+  const options = { timeoutMs: 500, policy: { fs: { read: ['/usr', '/work'], write: ['/work/out'] }, resources: { pids: 64 }, net: { egress: 'none' } } };
+  await withServer(async (req, res) => {
+    assert.deepEqual(await json(req), { cmd: ['true'], ...options });
+    stream(res, [started, exited()]);
+  }, async client => { await client.machine(id).exec(['true'], options); });
+});
+
+for (const call of ['createMachine', 'exec']) {
+  test(`a widening ${call} policy is a SandpiperError with the host's message`, async () => {
+    const message = `${call === 'exec' ? 'exec' : 'machine'} layer widens resources.pids: 4096 is not within 1024`;
+    const layer = { resources: { pids: 4096 } };
+    await withServer((_req, res) => res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: message })), async client => {
+      const pending = call === 'exec'
+        ? client.machine(id).exec(['true'], { policy: layer })
+        : client.createMachine({ template: 'node', policy: layer });
+      await assert.rejects(pending, error => error instanceof SandpiperError && error.status === 400 && error.message === message);
+    });
+  });
+}
+
+test('machine info with a policy that is not an object is refused', async () => {
+  for (const bad of [null, 'none', [], 1]) {
+    await withServer((_req, res) => res.end(JSON.stringify({ ...info, policy: bad })), async client => {
+      await assert.rejects(client.machine(id).info(), StreamError);
+    });
+  }
+});
+
+test('machine.created carries the resolved policy, or none from an older host', async () => {
+  const events = [event('machine.created', 1, { template: 'node', metadata: null, policy }),
+    event('machine.created', 2, { template: 'node', metadata: null }), { ...destroyed, seq: 3 }];
+  await withServer((_req, res) => stream(res, events), async client => {
+    assert.deepEqual(await all(client.events(id)), events);
+  });
+});
+
+test('machine.created with a policy that is not an object throws StreamError', async () => {
+  for (const bad of [null, 'none', [], 1]) {
+    await withServer((_req, res) => stream(res, [event('machine.created', 1, { template: 'node', metadata: null, policy: bad })]), async client => {
+      await assert.rejects(all(client.events(id)), error => error instanceof StreamError && /machine\.created/.test(error.message));
+    });
+  }
+});
