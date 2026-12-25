@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cgroup::Pids;
 use crate::confine;
+use crate::view::{self, View};
 use sandpiper_proto::{
     DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, GUEST_PORT, PROTOCOL_VERSION, read_frame,
     write_frame,
@@ -38,11 +39,19 @@ pub fn serve() -> io::Result<()> {
             None
         }
     };
+    // The same for the staging directory of filesystem views.
+    let views = match view::setup() {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("sandpiper-guest: no filesystem views: {e}");
+            false
+        }
+    };
     let listener = vsock_listen(GUEST_PORT)?;
     loop {
         let conn = vsock_accept(&listener)?;
         // One exchange at a time is enough for M0; the host serialises.
-        if let Err(e) = handle(conn, pids.as_mut()) {
+        if let Err(e) = handle(conn, pids.as_mut(), views) {
             eprintln!("sandpiper-guest: connection failed: {e}");
         }
         reap_orphans();
@@ -111,9 +120,11 @@ fn vsock_accept(listener: &OwnedFd) -> io::Result<File> {
 ///
 /// This thread only watches: the child's exit, a host hang-up, the pumps.
 ///
-/// No exec runs without its `pids` limits: with no pids cgroup, or limits
-/// that cannot be set, it is refused (fails closed).
-fn handle(conn: File, pids: Option<&mut Pids>) -> io::Result<()> {
+/// No exec runs without its `pids` limits or its filesystem view: with no
+/// pids cgroup, limits that cannot be set, no staging directory for views
+/// (`views` false), or a view that cannot be planned, it is refused (fails
+/// closed).
+fn handle(conn: File, pids: Option<&mut Pids>, views: bool) -> io::Result<()> {
     let mut reader = conn.try_clone()?;
     let conn_fd = conn.as_raw_fd();
     let writer: Writer = Arc::new(Mutex::new(conn));
@@ -138,11 +149,24 @@ fn handle(conn: File, pids: Option<&mut Pids>) -> io::Result<()> {
     let Some(pids) = pids else {
         return refuse(&writer, "the guest kernel has no pids cgroup".into(), 126);
     };
+    if !views {
+        return refuse(&writer, "the guest has no filesystem views".into(), 126);
+    }
+    let view = match View::plan(&req.confine, req.cwd.as_deref().unwrap_or("/")) {
+        Ok(view) => view,
+        Err(e) => {
+            return refuse(
+                &writer,
+                format!("cannot set up the filesystem view: {e}"),
+                126,
+            );
+        }
+    };
     let cgroup_procs = match pids.prepare(req.confine.pids_machine, req.confine.pids_exec) {
         Ok(procs) => procs,
         Err(e) => return refuse(&writer, format!("cannot set the pids limits: {e}"), 126),
     };
-    let mut child = match command(&req, cgroup_procs).spawn() {
+    let mut child = match command(&req, view, cgroup_procs).spawn() {
         Ok(child) => child,
         Err(e) => {
             let code = if e.kind() == io::ErrorKind::NotFound {
@@ -453,10 +477,14 @@ fn forward<R: Read>(
 }
 
 /// `cgroup_procs` is the exec's `cgroup.procs`, open for writing. The child
-/// joins that cgroup and drops to the workload uid itself, in `pre_exec`
-/// (`confine::apply`). std's own `uid` and `gid` are not used: std changes
-/// them before `pre_exec`, and joining the cgroup needs root.
-fn command(req: &ExecRequest, cgroup_procs: File) -> Command {
+/// enters its filesystem view, joins that cgroup, drops to the workload uid
+/// and enters its working directory itself, in `pre_exec`
+/// (`confine::apply`). std's own `uid`, `gid` and `current_dir` are not
+/// used: std applies them before `pre_exec`, entering the view and joining
+/// the cgroup need root, and the working directory is the view's. The
+/// command drops the view, closing the agent's tree descriptors, when it is
+/// dropped after the fork.
+fn command(req: &ExecRequest, view: View, cgroup_procs: File) -> Command {
     let (program, args) = req
         .argv
         .split_first()
@@ -465,17 +493,18 @@ fn command(req: &ExecRequest, cgroup_procs: File) -> Command {
     let mut cmd = Command::new(program);
     // Its own process group, so a hang-up kills everything it started.
     cmd.process_group(0);
-    // SAFETY: `apply` makes only async-signal-safe calls (write, setgroups,
-    // setgid, setuid, prctl, syscall). The descriptor is close-on-exec, so
-    // the workload never holds it.
+    // SAFETY: `apply` makes only async-signal-safe calls (unshare, mount,
+    // openat2, mkdirat, mknodat, move_mount, chdir, pivot_root, umount2,
+    // close, write, setgroups, setgid, setuid, prctl, syscall) and does not
+    // allocate. Every descriptor it uses is close-on-exec, so the workload
+    // never holds one.
     unsafe {
-        cmd.pre_exec(move || confine::apply(&cgroup_procs, &filter));
+        cmd.pre_exec(move || confine::apply(&view, &cgroup_procs, &filter));
     }
     cmd.args(args)
         .env_clear()
         .env("PATH", DEFAULT_PATH)
         .envs(req.env.iter().map(|(k, v)| (k, v)))
-        .current_dir(req.cwd.as_deref().unwrap_or("/"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

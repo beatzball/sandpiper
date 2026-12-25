@@ -10,6 +10,8 @@ mod cgroup;
 mod confine;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod view;
 
 #[cfg(target_os = "linux")]
 fn main() {

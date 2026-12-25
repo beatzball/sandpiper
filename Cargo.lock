@@ -377,6 +377,7 @@ name = "sandpiper-guest"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "sandpiper-policy",
  "sandpiper-proto",
  "sandpiper-seccomp",
 ]

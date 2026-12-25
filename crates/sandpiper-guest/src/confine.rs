@@ -1,7 +1,8 @@
 //! The in-guest part of the first wall (DESIGN.md §4.4): every workload runs
 //! as an unprivileged uid, with no new privileges, under a seccomp filter
-//! that refuses vsock sockets, io_uring, namespaces and tracing. Root inside
-//! the guest is kept for the guest agent.
+//! that refuses vsock sockets, io_uring, namespaces and tracing, in the
+//! filesystem view of its exec (`view`, §7). Root inside the guest is kept
+//! for the guest agent.
 //!
 //! Applied in the child between fork and exec. If any step fails the child
 //! never execs, so a guest kernel without seccomp fails closed.
@@ -10,6 +11,8 @@ use std::fs::File;
 use std::io;
 
 use sandpiper_seccomp::{Filter, errno};
+
+use crate::view::View;
 
 /// The uid and gid every workload runs as. Templates must not give this uid
 /// anything a workload should not have.
@@ -48,11 +51,13 @@ pub fn workload_filter() -> Vec<libc::sock_filter> {
 }
 
 /// Runs in the forked child, as root, before exec. Only async-signal-safe
-/// calls (write, setgroups, setgid, setuid, prctl, syscall). In this order:
-/// join the exec's cgroup, which needs root, before the child can fork;
-/// drop supplementary groups, then the gid, then the uid; install the
-/// filter as the unprivileged uid.
-pub fn apply(cgroup_procs: &File, filter: &[libc::sock_filter]) -> io::Result<()> {
+/// calls, and no allocation. In this order: enter the exec's filesystem
+/// view, which needs root; join the exec's cgroup, which needs root, before
+/// the child can fork; drop supplementary groups, then the gid, then the
+/// uid; enter the working directory in the view, as the workload; install
+/// the filter as the unprivileged uid.
+pub fn apply(view: &View, cgroup_procs: &File, filter: &[libc::sock_filter]) -> io::Result<()> {
+    view.enter()?;
     crate::cgroup::join(cgroup_procs)?;
     // SAFETY: plain calls in the forked child; each result is checked.
     unsafe {
@@ -63,6 +68,7 @@ pub fn apply(cgroup_procs: &File, filter: &[libc::sock_filter]) -> io::Result<()
             return Err(io::Error::last_os_error());
         }
     }
+    view.enter_cwd()?;
     sandpiper_seccomp::install(filter, false)
 }
 
