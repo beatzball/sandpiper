@@ -39,7 +39,7 @@ pub fn serve() -> io::Result<()> {
             None
         }
     };
-    // The same for the staging directory of filesystem views.
+    // The same for the staging area of filesystem views.
     let views = match view::setup() {
         Ok(()) => true,
         Err(e) => {
@@ -121,7 +121,7 @@ fn vsock_accept(listener: &OwnedFd) -> io::Result<File> {
 /// This thread only watches: the child's exit, a host hang-up, the pumps.
 ///
 /// No exec runs without its `pids` limits or its filesystem view: with no
-/// pids cgroup, limits that cannot be set, no staging directory for views
+/// pids cgroup, limits that cannot be set, no staging area for views
 /// (`views` false), or a view that cannot be planned, it is refused (fails
 /// closed).
 fn handle(conn: File, pids: Option<&mut Pids>, views: bool) -> io::Result<()> {

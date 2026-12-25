@@ -36,6 +36,10 @@ use sandpiper_proto::Confine;
 
 use crate::confine::{WORKLOAD_GID, WORKLOAD_UID};
 
+/// The agent's own area: a tmpfs, root's, mode 0700. Mounted at boot by
+/// [`setup`].
+const RUN: &str = "/run/sandpiper";
+const RUN_C: &CStr = c"/run/sandpiper";
 /// Where each view is put together, in the child's own mount namespace,
 /// before it becomes the child's root. Made at boot by [`setup`].
 const STAGING: &str = "/run/sandpiper/view";
@@ -64,12 +68,12 @@ const WRITE: u64 = libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV;
 /// A cover over a denied prefix.
 const SEALED: u64 = READ | libc::MOUNT_ATTR_NOEXEC;
 
-/// At boot: the staging directory, which only root can reach (mode 0700),
-/// and the empty file that covers a denied file.
+/// At boot: the agent's area on a tmpfs, the staging directory in it, and
+/// the empty file that covers a denied file. Only root can reach them (mode
+/// 0700).
 pub fn setup() -> io::Result<()> {
-    for dir in ["/run/sandpiper", STAGING] {
-        root_dir(dir).map_err(context(format!("make {dir}")))?;
-    }
+    mount_run().map_err(context(format!("mount a tmpfs on {RUN}")))?;
+    root_dir(STAGING).map_err(context(format!("make {STAGING}")))?;
     fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -82,6 +86,24 @@ pub fn setup() -> io::Result<()> {
             f.set_permissions(fs::Permissions::from_mode(0o000))
         })
         .map_err(context(format!("make {EMPTY_FILE}")))
+}
+
+/// A tmpfs on [`RUN`], root's, mode 0700, made there if missing. On a
+/// tmpfs the area is root's whatever the root filesystem is: on a directory
+/// root (`sandpiper-vmm run --root`, over virtio-fs) each file belongs to
+/// the host user, and root cannot `chown` it. It also keeps the area off
+/// the machine's disk. The mount point must be a directory, not a symlink.
+fn mount_run() -> io::Result<()> {
+    match fs::create_dir(RUN) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        r => r?,
+    }
+    let at = open_nofollow(libc::AT_FDCWD, RUN_C, libc::O_PATH | libc::O_DIRECTORY)?;
+    let tree = tmpfs(
+        &[(c"mode", c"0700")],
+        libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV | libc::MOUNT_ATTR_NOEXEC,
+    )?;
+    move_mount(&tree, &at)
 }
 
 /// Make a directory, root's, mode 0700. One that exists is taken over if it
@@ -303,23 +325,28 @@ impl Mount {
         let Some(target) = self.at.open()? else {
             return Ok(());
         };
-        // SAFETY: move_mount between two descriptors we own, with empty
-        // paths.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_move_mount,
-                self.tree.as_raw_fd(),
-                c"".as_ptr(),
-                target.as_raw_fd(),
-                c"".as_ptr(),
-                libc::MOVE_MOUNT_F_EMPTY_PATH | libc::MOVE_MOUNT_T_EMPTY_PATH,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        move_mount(&self.tree, &target)
     }
+}
+
+/// Attach the detached `tree` on `target`, both descriptors.
+/// Async-signal-safe.
+fn move_mount(tree: &OwnedFd, target: &OwnedFd) -> io::Result<()> {
+    // SAFETY: move_mount between two descriptors we own, with empty paths.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            target.as_raw_fd(),
+            c"".as_ptr(),
+            libc::MOVE_MOUNT_F_EMPTY_PATH | libc::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl At {
