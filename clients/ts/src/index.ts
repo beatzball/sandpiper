@@ -106,12 +106,15 @@ async function readJson(response: Response, signal: AbortSignal | undefined): Pr
 
 const STATES = new Set(['starting', 'running', 'stopping', 'destroyed', 'failed']);
 const nullable = (value: unknown, type: string) => value === null || typeof value === type;
+/** A JSON object: not null and not an array. */
+const isObject = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value);
 
 function machineInfo(value: Record<string, unknown>): MachineInfo {
-  const { id, state, reason, template, createdAt, expiresAt, idleMs } = value;
+  const { id, state, reason, template, createdAt, expiresAt, idleMs, policy } = value;
   if (typeof id !== 'string' || !ID.test(id) || typeof state !== 'string' || !STATES.has(state) ||
       !nullable(reason, 'string') || !nullable(template, 'string') || !nullable(createdAt, 'number') ||
-      (expiresAt !== undefined && typeof expiresAt !== 'number') || (idleMs !== undefined && typeof idleMs !== 'number')) {
+      (expiresAt !== undefined && typeof expiresAt !== 'number') || (idleMs !== undefined && typeof idleMs !== 'number') ||
+      (policy !== undefined && !isObject(policy))) {
     throw new StreamError('Invalid machine info from the host');
   }
   return value as unknown as MachineInfo;
@@ -139,7 +142,8 @@ function check(value: unknown): SandpiperEvent | Skipped {
   if (!strings('machine') || !integer('time')) throw invalid('bad envelope');
   let valid: boolean;
   switch (type) {
-    case 'machine.created': valid = strings('template') && 'metadata' in event; break;
+    // A host without policies sends no `policy`.
+    case 'machine.created': valid = strings('template') && 'metadata' in event && (event.policy === undefined || isObject(event.policy)); break;
     case 'machine.checked': valid = stringArray('walls'); break;
     case 'machine.running': valid = integer('readyMs'); break;
     case 'machine.failed':
@@ -391,14 +395,14 @@ export class Machine {
    * connection drops after `exec.started`, the rest comes from the event log.
    */
   async *execStream(cmd: readonly string[], options: ExecOptions = {}): AsyncGenerator<ExecStreamEvent> {
-    const { signal, stdin, cwd, env, timeoutMs } = options;
+    const { signal, stdin, cwd, env, timeoutMs, policy } = options;
     const maxRetries = options.maxRetries ?? EXEC_RESUME_RETRIES;
     checkRetries(maxRetries);
     const input = stdin instanceof Uint8Array
       ? { stdinBase64: Buffer.from(stdin).toString('base64') }
       : { stdin };
     const response = await this.#transport.request(`/v1/machines/${this.id}/exec`, 'POST',
-      { cmd, cwd, env, timeoutMs, ...input }, signal);
+      { cmd, cwd, env, timeoutMs, policy, ...input }, signal);
     let execId: string | undefined;
     let last = 0;
     // `fromLog` events are the whole machine's; skip what is not this exec.

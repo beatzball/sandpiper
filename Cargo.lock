@@ -377,8 +377,17 @@ name = "sandpiper-guest"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "sandpiper-policy",
  "sandpiper-proto",
  "sandpiper-seccomp",
+]
+
+[[package]]
+name = "sandpiper-policy"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -413,6 +422,7 @@ dependencies = [
  "base64",
  "libc",
  "rusqlite",
+ "sandpiper-policy",
  "sandpiper-proto",
  "serde",
  "serde_json",

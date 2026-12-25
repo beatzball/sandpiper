@@ -21,14 +21,17 @@ const CONTROLLERS: &str = "+cpu +memory +pids +io";
 /// Memory the VMM process needs beyond the guest's RAM.
 const VMM_OVERHEAD_MIB: u64 = 256;
 /// Threads and processes of one machine: its supervisor, VMM and relay.
+/// Not the policy's `pids`: host cgroups see only VMM threads, so the guest
+/// enforces that one (§4.2).
 const MAX_PIDS: u32 = 1024;
 /// Disk I/O ceiling per machine.
 const IO_BPS: u64 = 200 << 20;
 const IO_IOPS: u64 = 4000;
 
+/// A machine's resolved `resources` (§7.1).
 #[derive(Clone, Copy)]
 pub struct Limits {
-    pub cpus: u8,
+    pub cpus: u32,
     pub mem_mib: u32,
 }
 
@@ -128,7 +131,7 @@ impl Root {
         .and_then(|()| {
             set(
                 "cpu.max",
-                format!("{} 100000", u32::from(limits.cpus) * 100_000),
+                format!("{} 100000", u64::from(limits.cpus) * 100_000),
             )
         })
         .and_then(|()| match &self.disk {

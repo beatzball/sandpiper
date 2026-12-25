@@ -8,6 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/beatzball/sandpiper"
 
 [workspace.dependencies]
+sandpiper-policy = { path = "crates/sandpiper-policy" }
 sandpiper-proto = { path = "crates/sandpiper-proto" }
 sandpiper-seccomp = { path = "crates/sandpiper-seccomp" }
 serde = { version = "1", features = ["derive"] }

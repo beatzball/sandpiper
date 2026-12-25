@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! guest → host   Ready(version)
-//! host  → guest  Exec(request)
+//! host  → guest  Exec(request)                    request carries its Confine
 //! host  → guest  Stdin(bytes)*  Stdin(empty)      empty = end of input
 //! guest → host   Stdout(bytes)* Stderr(bytes)*    interleaved
 //! guest → host   Error(text)?                     only if the command could not start
@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 /// The vsock port the guest agent listens on.
 pub const GUEST_PORT: u32 = 1024;
 
-/// Bumped whenever a frame's meaning changes.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Bumped whenever a frame's meaning changes. Version 2: every `Exec`
+/// carries its [`Confine`].
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Largest payload a frame may carry, in bytes.
 pub const MAX_FRAME: usize = 1 << 20;
@@ -32,7 +33,7 @@ pub const MAX_FRAME: usize = 1 << 20;
 /// Default cap on each output stream of one exec, in bytes.
 pub const DEFAULT_OUTPUT_CAP: usize = 1 << 20;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     pub argv: Vec<String>,
     #[serde(default)]
@@ -43,6 +44,86 @@ pub struct ExecRequest {
     /// marks its `Exit` as timed out. The host keeps its own, later limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Required, with no default: a request without one does not decode,
+    /// so the guest never runs an exec unconfined.
+    pub confine: Confine,
+}
+
+/// The in-guest confinement of one exec (§4.4, §7.2), resolved by the host
+/// from the policy stack (§7.1). Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confine {
+    /// One to [`MAX_FS_LEVELS`] levels of the stack, top first. The guest
+    /// applies the last one. Each level must lie within the one above it;
+    /// the guest checks this again after resolving symlinks (§7.1). An
+    /// empty chain, or a longer one, does not decode.
+    #[serde(deserialize_with = "bounded_fs_chain")]
+    pub fs_chain: Vec<Fs>,
+    /// The `pids` limit of the machine's whole workload cgroup.
+    pub pids_machine: u32,
+    /// The `pids` limit of this exec's own cgroup.
+    pub pids_exec: u32,
+    /// Refuse internet sockets. True only when the exec narrows egress
+    /// below the machine's.
+    pub no_net: bool,
+}
+
+/// Most levels a [`Confine::fs_chain`] may hold.
+pub const MAX_FS_LEVELS: usize = 4;
+
+fn bounded_fs_chain<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Fs>, D::Error> {
+    let chain = Vec::<Fs>::deserialize(d)?;
+    if chain.is_empty() || chain.len() > MAX_FS_LEVELS {
+        return Err(serde::de::Error::custom(format!(
+            "fs_chain holds {} levels, not 1 to {MAX_FS_LEVELS}",
+            chain.len()
+        )));
+    }
+    Ok(chain)
+}
+
+/// One level's filesystem rules (§7): absolute path prefixes inside the
+/// guest. `write` implies read; `deny` wins over both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fs {
+    pub read: Vec<String>,
+    pub write: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl Confine {
+    /// For development: read everything, write `/tmp` and `/work`, which
+    /// is what an M1 exec could do.
+    pub fn permissive() -> Self {
+        Confine {
+            fs_chain: vec![Fs {
+                read: vec!["/".into()],
+                write: vec!["/tmp".into(), "/work".into()],
+                deny: Vec::new(),
+            }],
+            pids_machine: 1024,
+            pids_exec: 1024,
+            no_net: false,
+        }
+    }
+
+    /// For the host's wall check, in place of the machine's policy: the probe
+    /// reads what it inspects and writes nothing, and keeps its network so
+    /// its canaries reach the wall they test. Both `pids` limits are
+    /// `pids_machine`, the value the probe checks for. Nothing else can be
+    /// changed.
+    pub fn wall_probe(pids_machine: u32) -> Self {
+        Confine {
+            fs_chain: vec![Fs {
+                read: vec!["/".into()],
+                write: Vec::new(),
+                deny: Vec::new(),
+            }],
+            pids_machine,
+            pids_exec: pids_machine,
+            no_net: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -204,6 +285,7 @@ mod tests {
             env: vec![("A".into(), "b".into())],
             cwd: Some("/work".into()),
             timeout_ms: Some(1500),
+            confine: Confine::permissive(),
         }));
         round_trip(Frame::Stdin(b"in".to_vec()));
         round_trip(Frame::Stdin(Vec::new()));
@@ -270,7 +352,9 @@ mod tests {
             Frame::Exec(ExecRequest {
                 argv: vec!["sh".into(), "-c".into(), "true".into()],
                 env: vec![("K".into(), "v".into())],
-                ..Default::default()
+                cwd: None,
+                timeout_ms: None,
+                confine: Confine::permissive(),
             }),
             Frame::Stdout(b"output".to_vec()),
             Frame::Exit(ExitStatus {
@@ -300,6 +384,87 @@ mod tests {
                     assert_eq!(read_frame(&mut buf.as_slice()).unwrap(), Some(frame));
                 }
             }
+        }
+    }
+
+    /// Three levels, as the host sends them: template, machine, exec.
+    fn three_level_exec() -> ExecRequest {
+        ExecRequest {
+            argv: vec!["ls".into()],
+            env: Vec::new(),
+            cwd: Some("/work/app".into()),
+            timeout_ms: None,
+            confine: Confine {
+                fs_chain: vec![
+                    Fs {
+                        read: vec!["/".into()],
+                        write: vec!["/tmp".into(), "/work".into()],
+                        deny: vec!["/etc/shadow".into()],
+                    },
+                    Fs {
+                        read: vec!["/usr".into(), "/work".into()],
+                        write: vec!["/work/app".into()],
+                        deny: vec!["/etc/shadow".into()],
+                    },
+                    Fs {
+                        read: vec!["/usr".into()],
+                        write: vec!["/work/app/out".into()],
+                        deny: vec!["/etc/shadow".into(), "/work/app/.env".into()],
+                    },
+                ],
+                pids_machine: 256,
+                pids_exec: 64,
+                no_net: true,
+            },
+        }
+    }
+
+    #[test]
+    fn exec_round_trips_with_its_confine() {
+        round_trip(Frame::Exec(three_level_exec()));
+        round_trip(Frame::Exec(ExecRequest {
+            confine: Confine::wall_probe(128),
+            ..three_level_exec()
+        }));
+    }
+
+    /// The JSON payload of [`three_level_exec`], changed by `edit`, as an
+    /// `Exec` frame payload.
+    fn decode_edited(edit: impl FnOnce(&mut serde_json::Value)) -> io::Result<Frame> {
+        let mut v = serde_json::to_value(three_level_exec()).unwrap();
+        edit(&mut v);
+        Frame::decode_payload(T_EXEC, serde_json::to_vec(&v).unwrap())
+    }
+
+    #[test]
+    fn exec_without_a_full_confine_does_not_decode() {
+        assert!(decode_edited(|_| {}).is_ok());
+        let missing_confine = decode_edited(|v| {
+            v.as_object_mut().unwrap().remove("confine");
+        });
+        assert!(missing_confine.unwrap_err().to_string().contains("confine"));
+        let empty_chain = decode_edited(|v| v["confine"]["fs_chain"] = serde_json::json!([]));
+        assert!(empty_chain.unwrap_err().to_string().contains("fs_chain"));
+        let five_levels = decode_edited(|v| {
+            let level = v["confine"]["fs_chain"][0].clone();
+            v["confine"]["fs_chain"] = serde_json::json!(vec![level; 5]);
+        });
+        assert!(five_levels.unwrap_err().to_string().contains("fs_chain"));
+        // Every field is required: none falls back to a default.
+        for field in ["fs_chain", "pids_machine", "pids_exec", "no_net"] {
+            let r = decode_edited(|v| {
+                v["confine"].as_object_mut().unwrap().remove(field);
+            });
+            assert!(r.is_err(), "decoded without confine.{field}");
+        }
+        for field in ["read", "write", "deny"] {
+            let r = decode_edited(|v| {
+                v["confine"]["fs_chain"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+            });
+            assert!(r.is_err(), "decoded without fs.{field}");
         }
     }
 

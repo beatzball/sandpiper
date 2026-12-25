@@ -5,9 +5,13 @@
 //! dials out. Workloads run unprivileged and cannot reach vsock (`confine`).
 
 #[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
 mod confine;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod view;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -19,8 +23,11 @@ fn main() {
     {
         std::process::exit(match what.as_str() {
             "walls" => match rest {
-                [code, canaries @ ..] => confine::probe_walls(code, canaries),
-                [] => 2,
+                [flag, pids, code, canaries @ ..] if flag == "--pids" => match pids.parse() {
+                    Ok(pids) => confine::probe_walls(pids, code, canaries),
+                    Err(_) => 2,
+                },
+                _ => 2,
             },
             _ => confine::probe(what),
         });

@@ -3,10 +3,13 @@
 //!
 //! ```text
 //! sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N]
-//!            [--cpus N] [--mem MIB] [--allow-weak-host]
+//!            [--cpus N] [--mem MIB] [--pool-policy PATH] [--allow-weak-host]
 //! ```
 //!
-//! Templates are disk images at `<state>/templates/<name>.img`. The API
+//! Templates are disk images at `<state>/templates/<name>.img`, each with
+//! an optional policy layer beside it at `<name>.policy.json` (§7.1). The
+//! pool policy is the `--pool-policy` file, which may only narrow what the
+//! flags allow; without one, machines have no network. The API
 //! token is read from `<state>/token`, made on first start. On Linux the
 //! host agent runs as root and sandboxes every VMM; setting
 //! `SANDPIPER_UNSANDBOXED=1` skips the sandbox, for development only.
@@ -23,6 +26,7 @@ mod events;
 mod firewall;
 mod ids;
 mod machines;
+mod policy;
 #[cfg(target_os = "linux")]
 mod walls;
 
@@ -37,6 +41,11 @@ use std::time::Duration;
 
 use machines::{Config, Manager};
 
+/// The host's time limits: the ceiling of every machine's `time` (§7).
+const IDLE: Duration = Duration::from_secs(15 * 60);
+const MAX: Duration = Duration::from_secs(4 * 3600);
+const EXEC_MAX: Duration = Duration::from_secs(3600);
+
 struct Opts {
     listen: String,
     state: PathBuf,
@@ -44,6 +53,7 @@ struct Opts {
     max_machines: usize,
     cpus: u8,
     mem: u32,
+    pool_policy: Option<PathBuf>,
     allow_weak_host: bool,
 }
 
@@ -55,6 +65,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         max_machines: 16,
         cpus: 1,
         mem: 512,
+        pool_policy: None,
         allow_weak_host: false,
     };
     let mut it = args.iter();
@@ -79,6 +90,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     .parse()
                     .map_err(|_| "--mem must be a number")?
             }
+            "--pool-policy" => o.pool_policy = Some(val("--pool-policy")?.into()),
             "--allow-weak-host" => o.allow_weak_host = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -93,7 +105,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("sandpiperd: {e}");
             eprintln!(
-                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--allow-weak-host]"
+                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--allow-weak-host]"
             );
             return ExitCode::from(2);
         }
@@ -108,6 +120,9 @@ fn main() -> ExitCode {
 }
 
 fn run(o: Opts) -> io::Result<()> {
+    // First, so a bad pool file fails on any host, before the sandbox checks.
+    let ceiling = policy::host_ceiling(o.cpus, o.mem, IDLE, MAX, EXEC_MAX);
+    let pool = policy::pool_policy(o.pool_policy.as_deref(), &ceiling)?;
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
     let unsandboxed = std::env::var_os("SANDPIPER_UNSANDBOXED").is_some();
@@ -155,11 +170,7 @@ fn run(o: Opts) -> io::Result<()> {
             vmm,
             sandbox,
             max_machines: o.max_machines,
-            cpus: o.cpus,
-            mem_mib: o.mem,
-            idle: Duration::from_secs(15 * 60),
-            max: Duration::from_secs(4 * 3600),
-            exec_max: Duration::from_secs(3600),
+            pool,
         },
         Arc::clone(&log),
     )?;
