@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use sandpiper_policy::Layer;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
@@ -126,7 +127,10 @@ fn machine_id(id: &str) -> Result<(), ApiError> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
     template: String,
+    /// The short form of `policy.time.idleMs` and `maxMs` (D12).
     ttl: Option<Ttl>,
+    /// The machine layer of the policy (§7.1).
+    policy: Option<Value>,
     metadata: Option<Value>,
 }
 
@@ -135,6 +139,30 @@ struct CreateBody {
 struct Ttl {
     idle_ms: Option<u64>,
     max_ms: Option<u64>,
+}
+
+/// The machine layer of a create (§7.1): `policy`, with `ttl` as the short
+/// form of its `time.idleMs` and `time.maxMs` (D12).
+fn machine_layer(policy: Option<Value>, ttl: Option<Ttl>) -> Result<Layer, ApiError> {
+    let mut layer = match policy {
+        Some(p) => Layer::parse(&p.to_string()).map_err(|e| bad(format!("policy: {e}")))?,
+        None => Layer::default(),
+    };
+    if let Some(ttl) = ttl {
+        let time = layer.time.get_or_insert_default();
+        if time.idle_ms.is_some() || time.max_ms.is_some() {
+            return Err(bad("give ttl or policy.time, not both"));
+        }
+        // The same floor as `time` in a policy.
+        for (field, ms) in [("idleMs", ttl.idle_ms), ("maxMs", ttl.max_ms)] {
+            if ms == Some(0) {
+                return Err(bad(format!("ttl.{field}: must be at least 1, not 0")));
+            }
+        }
+        time.idle_ms = ttl.idle_ms;
+        time.max_ms = ttl.max_ms;
+    }
+    Ok(layer)
 }
 
 async fn create(
@@ -146,14 +174,9 @@ async fn create(
     {
         return Err(bad(format!("metadata is over {MAX_METADATA} bytes")));
     }
-    let ttl = body.ttl.unwrap_or(Ttl {
-        idle_ms: None,
-        max_ms: None,
-    });
     let req = CreateRequest {
+        policy: machine_layer(body.policy, body.ttl)?,
         template: body.template,
-        idle: ttl.idle_ms.map(Duration::from_millis),
-        max: ttl.max_ms.map(Duration::from_millis),
         metadata: body.metadata,
     };
     let mgr = Arc::clone(&app.mgr);
@@ -333,5 +356,78 @@ mod tests {
         assert!(exec_args(body(json!({"cmd": ["env"], "env": {"": "c"}}))).is_err());
         assert!(exec_args(body(json!({"cmd": ["a\u{0}b"]}))).is_err());
         assert!(serde_json::from_value::<ExecBody>(json!({"cmd": [], "shell": true})).is_err());
+    }
+
+    /// The machine layer of a create body.
+    fn layer(v: Value) -> Result<Layer, ApiError> {
+        let b: CreateBody = serde_json::from_value(v).unwrap();
+        machine_layer(b.policy, b.ttl)
+    }
+
+    fn refused(r: Result<Layer, ApiError>) -> String {
+        let e = r.expect_err("should be refused");
+        assert_eq!(e.0, StatusCode::BAD_REQUEST, "{}", e.1);
+        e.1
+    }
+
+    #[test]
+    fn ttl_is_the_short_form_of_policy_time() {
+        let l = layer(json!({
+            "template": "base",
+            "ttl": { "idleMs": 1500, "maxMs": 2500 },
+            "policy": { "time": { "execMaxMs": 500 }, "resources": { "cpus": 1 } }
+        }))
+        .unwrap();
+        let want = Layer::parse(
+            &json!({
+                "time": { "idleMs": 1500, "maxMs": 2500, "execMaxMs": 500 },
+                "resources": { "cpus": 1 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(l, want);
+        assert_eq!(
+            layer(json!({"template": "base"})).unwrap(),
+            Layer::default()
+        );
+    }
+
+    #[test]
+    fn ttl_and_policy_time_together_are_refused() {
+        for (ttl, time) in [
+            (json!({ "idleMs": 1500 }), json!({ "idleMs": 1500 })),
+            (json!({ "idleMs": 1500 }), json!({ "maxMs": 2500 })),
+            (json!({ "maxMs": 2500 }), json!({ "idleMs": 1500 })),
+            (json!({}), json!({ "maxMs": 2500 })),
+        ] {
+            let body = json!({ "template": "base", "ttl": ttl, "policy": { "time": time } });
+            assert_eq!(
+                refused(layer(body)),
+                "give ttl or policy.time, not both",
+                "{ttl} with {time}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_ttl_is_refused() {
+        for ttl in [json!({ "idleMs": 0 }), json!({ "maxMs": 0 })] {
+            let e = refused(layer(json!({ "template": "base", "ttl": ttl })));
+            assert!(e.contains("must be at least 1"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_policy_that_does_not_parse_is_refused_with_its_message() {
+        let e = refused(layer(json!({
+            "template": "base",
+            "policy": { "fs": { "write": ["work"] } }
+        })));
+        assert!(e.contains("fs.write[0]: must be an absolute path"), "{e}");
+        let e = refused(layer(
+            json!({ "template": "base", "policy": { "net": { "egress": "open" } } }),
+        ));
+        assert!(e.starts_with("policy: "), "{e}");
     }
 }

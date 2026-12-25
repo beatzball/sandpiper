@@ -28,14 +28,14 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use sandpiper_policy::Policy;
+use sandpiper_policy::{Egress, Layer, LayerName, Policy, Resources};
 use sandpiper_proto::{
     DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame, write_frame,
 };
 use serde_json::json;
 
 use crate::events::{Log, now_ms};
-use crate::ids;
+use crate::{ids, policy};
 
 /// Per-machine uids and gids are `UID_BASE + slot`: far above login users,
 /// the usual /etc/subuid ranges, and the ids `sandpiper-vmm run` uses.
@@ -78,13 +78,7 @@ pub struct Config {
     /// Sandbox each VMM (Linux, as root). Off only for development.
     pub sandbox: bool,
     pub max_machines: usize,
-    pub cpus: u8,
-    pub mem_mib: u32,
-    pub idle: Duration,
-    pub max: Duration,
-    pub exec_max: Duration,
     /// The top layer of every machine's policy (§7.1).
-    #[expect(dead_code, reason = "Manager::create reads it from M2 part 1 task 4")]
     pub pool: Policy,
 }
 
@@ -127,8 +121,8 @@ struct Machine {
     dir: PathBuf,
     created: Instant,
     created_ms: u64,
-    idle: Duration,
-    max: Duration,
+    /// The resolved policy (§7.1): its resources and time limits apply.
+    policy: Policy,
     child: Mutex<Child>,
     /// Closing it tells the VMM's supervisor to kill the machine.
     lifeline: Mutex<Option<io::PipeWriter>>,
@@ -156,6 +150,19 @@ impl Machine {
         *self.state.lock().expect("state lock")
     }
 
+    fn idle(&self) -> Duration {
+        Duration::from_millis(self.policy.time.idle_ms)
+    }
+
+    fn max(&self) -> Duration {
+        Duration::from_millis(self.policy.time.max_ms)
+    }
+
+    /// The longest an exec may run, and its timeout when it gives none.
+    fn exec_max(&self) -> Duration {
+        Duration::from_millis(self.policy.time.exec_max_ms)
+    }
+
     fn info(&self) -> serde_json::Value {
         let state = match self.state() {
             State::Starting => "starting",
@@ -168,8 +175,9 @@ impl Machine {
             "reason": *self.reason.lock().expect("reason lock"),
             "template": self.template,
             "createdAt": self.created_ms,
-            "expiresAt": self.created_ms + self.max.as_millis() as u64,
-            "idleMs": self.idle.as_millis() as u64,
+            "expiresAt": self.created_ms.saturating_add(self.policy.time.max_ms),
+            "idleMs": self.policy.time.idle_ms,
+            "policy": self.policy,
         })
     }
 
@@ -242,8 +250,8 @@ pub struct Manager {
 
 pub struct CreateRequest {
     pub template: String,
-    pub idle: Option<Duration>,
-    pub max: Option<Duration>,
+    /// The machine layer of its policy (§7.1).
+    pub policy: Layer,
     /// The caller's own data, kept with the machine's first event.
     pub metadata: Option<serde_json::Value>,
 }
@@ -374,41 +382,34 @@ impl Manager {
         if let Some(problem) = &*self.degraded.lock().expect("degraded lock") {
             return Err(Error::new(503, format!("this host is degraded: {problem}")));
         }
+        // The name is checked here, before it names a policy file.
         let image = self.template_image(&req.template)?;
-        let idle = req.idle.unwrap_or(self.cfg.idle);
-        let max = req.max.unwrap_or(self.cfg.max);
-        if idle > self.cfg.idle || max > self.cfg.max || idle.is_zero() || max.is_zero() {
-            return Err(Error::new(
-                400,
-                format!(
-                    "ttl must be positive and at most idleMs {} and maxMs {}",
-                    self.cfg.idle.as_millis(),
-                    self.cfg.max.as_millis()
-                ),
-            ));
-        }
+        let template = policy::template_layer(&self.cfg.state, &req.template)?;
+        let image_bytes = fs::metadata(&image)?.len();
+        let policy = resolve_policy(&self.cfg.pool, &template, &req.policy, image_bytes)?;
         let slot = self.alloc_slot()?;
         let uid = self.cfg.sandbox.then_some(UID_BASE + slot);
         let id = ids::new_id("m");
         if let Err(e) = self.log.append(
             &id,
             "machine.created",
-            json!({"template": req.template, "metadata": req.metadata}),
+            json!({"template": req.template, "metadata": req.metadata, "policy": policy}),
         ) {
             self.free_slot(slot);
             return Err(e.into());
         }
         let started = Instant::now();
         let dir = self.cfg.state.join("machines").join(&id);
-        let (child, lifeline, console, cgroup) = match self.launch(&id, &dir, &image, uid) {
-            Ok(parts) => parts,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                self.free_slot(slot);
-                let _ = self.finish(&id, Some(&e.to_string()), "failed to start");
-                return Err(Error::new(500, format!("machine failed to start: {e}")));
-            }
-        };
+        let (child, lifeline, console, cgroup) =
+            match self.launch(&id, &dir, &image, uid, &policy.resources) {
+                Ok(parts) => parts,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&dir);
+                    self.free_slot(slot);
+                    let _ = self.finish(&id, Some(&e.to_string()), "failed to start");
+                    return Err(Error::new(500, format!("machine failed to start: {e}")));
+                }
+            };
         let machine = Arc::new(Machine {
             id: id.clone(),
             template: req.template,
@@ -417,8 +418,7 @@ impl Manager {
             dir,
             created: started,
             created_ms: now_ms(),
-            idle,
-            max,
+            policy,
             child: Mutex::new(child),
             lifeline: Mutex::new(Some(lifeline)),
             cgroup,
@@ -635,6 +635,7 @@ impl Manager {
         dir: &Path,
         image: &Path,
         uid: Option<u32>,
+        resources: &Resources,
     ) -> io::Result<(
         Child,
         io::PipeWriter,
@@ -652,8 +653,8 @@ impl Manager {
         cmd.arg("boot")
             .arg("--disk")
             .arg(&disk)
-            .args(["--cpus", &self.cfg.cpus.to_string()])
-            .args(["--mem", &self.cfg.mem_mib.to_string()])
+            .args(["--cpus", &resources.cpus.to_string()])
+            .args(["--mem", &resources.memory_mb.to_string()])
             .arg("--die-with-parent");
         // Test builds only: open a wall on purpose, to show the check
         // catches it.
@@ -670,7 +671,7 @@ impl Manager {
                     "--gid",
                     &uid.to_string(),
                 ]);
-                self.make_cgroup(id, &mut cmd)?
+                self.make_cgroup(id, &mut cmd, resources)?
             }
             None => {
                 cmd.arg("--socket")
@@ -702,7 +703,12 @@ impl Manager {
     }
 
     #[cfg(target_os = "linux")]
-    fn make_cgroup(&self, id: &str, cmd: &mut Command) -> io::Result<Option<CgroupGroup>> {
+    fn make_cgroup(
+        &self,
+        id: &str,
+        cmd: &mut Command,
+        resources: &Resources,
+    ) -> io::Result<Option<CgroupGroup>> {
         use std::os::unix::process::CommandExt;
         let Some(root) = &self.cgroups else {
             return Ok(None);
@@ -710,8 +716,8 @@ impl Manager {
         let group = root.create(
             id,
             crate::cgroup::Limits {
-                cpus: self.cfg.cpus,
-                mem_mib: self.cfg.mem_mib,
+                cpus: resources.cpus,
+                mem_mib: resources.memory_mb,
             },
         )?;
         let procs = group.procs()?;
@@ -732,7 +738,12 @@ impl Manager {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn make_cgroup(&self, _: &str, _: &mut Command) -> io::Result<Option<CgroupGroup>> {
+    fn make_cgroup(
+        &self,
+        _: &str,
+        _: &mut Command,
+        _: &Resources,
+    ) -> io::Result<Option<CgroupGroup>> {
         Ok(None)
     }
 
@@ -795,22 +806,22 @@ impl Manager {
                 format!("cmd, env and cwd are over {MAX_REQUEST} bytes"),
             ));
         }
-        if let Some(t) = args.timeout
-            && (t.is_zero() || t > self.cfg.exec_max)
-        {
-            return Err(Error::new(
-                400,
-                format!(
-                    "timeoutMs must be positive and at most {}",
-                    self.cfg.exec_max.as_millis()
-                ),
-            ));
-        }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(Error::new(503, "the host agent is stopping"));
         }
         let not_running = || Error::new(404, format!("no running machine {id}"));
         let m = self.lookup(id).ok_or_else(not_running)?;
+        if let Some(t) = args.timeout
+            && (t.is_zero() || t > m.exec_max())
+        {
+            return Err(Error::new(
+                400,
+                format!(
+                    "timeoutMs must be positive and at most {}",
+                    m.exec_max().as_millis()
+                ),
+            ));
+        }
         // Under the state lock: a destroy either sees this exec as busy and
         // waits for its end, or this sees the machine stopping.
         let state = m.state.lock().expect("state lock");
@@ -853,7 +864,7 @@ impl Manager {
         let Some(m) = self.lookup(id) else {
             return;
         };
-        let timeout = args.timeout.unwrap_or(self.cfg.exec_max);
+        let timeout = args.timeout.unwrap_or(m.exec_max());
         let timed_out = Arc::new(AtomicBool::new(false));
         let result = self.exchange(&m, exec, args, timeout, &timed_out);
         let stopping = m.state() == State::Stopping;
@@ -1245,10 +1256,10 @@ impl Manager {
                 .flatten();
             let idle = m.state() == State::Running
                 && !m.busy.load(Ordering::SeqCst)
-                && m.last_active.lock().expect("lock").elapsed() >= m.idle;
+                && m.last_active.lock().expect("lock").elapsed() >= m.idle();
             let (reason, failed) = if let Some(status) = exited {
                 (format!("VMM exited ({status})"), true)
-            } else if m.created.elapsed() >= m.max {
+            } else if m.created.elapsed() >= m.max() {
                 ("max TTL reached".to_owned(), false)
             } else if idle {
                 ("idle TTL reached".to_owned(), false)
@@ -1276,6 +1287,41 @@ impl Manager {
             }
         });
     }
+}
+
+/// Resolves a machine's policy, pool → template → machine (§7.1), then
+/// refuses what this host cannot honour yet. `image_bytes` is the size of
+/// the template image, which must fit in `resources.diskMb` (D11).
+fn resolve_policy(
+    pool: &Policy,
+    template: &Layer,
+    machine: &Layer,
+    image_bytes: u64,
+) -> Result<Policy> {
+    let layers = [
+        (LayerName::Template, template),
+        (LayerName::Machine, machine),
+    ];
+    let policy =
+        sandpiper_policy::resolve(pool, &layers).map_err(|e| Error::new(400, e.to_string()))?;
+    // `net.expose: true` cannot get here: the pool says `false`.
+    if policy.net.egress == Egress::Allowlist {
+        return Err(Error::new(501, "egress allowlists arrive in M2 part 2"));
+    }
+    if !policy.secrets.is_empty() {
+        return Err(Error::new(501, "secret grants arrive in M3"));
+    }
+    let disk_mb = policy.resources.disk_mb;
+    if image_bytes > u64::from(disk_mb) << 20 {
+        return Err(Error::new(
+            400,
+            format!(
+                "the template image is {} MiB, larger than resources.diskMb {disk_mb}",
+                image_bytes.div_ceil(1 << 20)
+            ),
+        ));
+    }
+    Ok(policy)
 }
 
 /// How an exchange ended, short of an error.
@@ -1499,7 +1545,123 @@ fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A pool with no network and no secrets, as a host gives with no
+    /// `--pool-policy`.
+    fn pool() -> Policy {
+        Policy::parse(
+            &json!({
+                "fs": { "read": ["/"], "write": ["/tmp", "/work"], "deny": [] },
+                "net": { "egress": "none", "allow": [], "expose": false },
+                "secrets": [],
+                "resources": { "cpus": 2, "memoryMb": 1024, "diskMb": 4096, "pids": 1024 },
+                "time": { "idleMs": 900000, "maxMs": 14400000, "execMaxMs": 3600000 }
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn layer(v: Value) -> Layer {
+        Layer::parse(&v.to_string()).unwrap()
+    }
+
+    fn refused(r: Result<Policy>, status: u16) -> String {
+        let e = r.expect_err("should be refused");
+        assert_eq!(e.status, status, "{}", e.message);
+        e.message
+    }
+
+    /// No policy in the create gives the pool policy, which keeps M1
+    /// behaviour.
+    #[test]
+    fn no_layers_give_the_pool() {
+        let p = resolve_policy(&pool(), &Layer::default(), &Layer::default(), 256 * MIB);
+        assert_eq!(p.unwrap(), pool());
+    }
+
+    #[test]
+    fn the_template_and_machine_layers_narrow_the_pool() {
+        let template = layer(json!({ "fs": { "write": ["/work"] }, "resources": { "cpus": 1 } }));
+        let machine =
+            layer(json!({ "resources": { "memoryMb": 256 }, "time": { "idleMs": 1500 } }));
+        let p = resolve_policy(&pool(), &template, &machine, 256 * MIB).unwrap();
+        let mut want = pool();
+        want.fs.write = vec!["/work".into()];
+        want.resources.cpus = 1;
+        want.resources.memory_mb = 256;
+        want.time.idle_ms = 1500;
+        assert_eq!(p, want);
+    }
+
+    #[test]
+    fn a_widening_layer_is_refused_with_400_naming_the_layer() {
+        let machine = layer(json!({ "time": { "maxMs": 999999999 } }));
+        let e = refused(
+            resolve_policy(&pool(), &Layer::default(), &machine, 256 * MIB),
+            400,
+        );
+        assert!(e.starts_with("machine layer widens time.maxMs: "), "{e}");
+        let template = layer(json!({ "resources": { "cpus": 3 } }));
+        let e = refused(
+            resolve_policy(&pool(), &template, &Layer::default(), 256 * MIB),
+            400,
+        );
+        assert!(
+            e.starts_with("template layer widens resources.cpus: "),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_egress_allowlist_is_refused_with_501() {
+        let mut pool = pool();
+        pool.net.egress = sandpiper_policy::Egress::Allowlist;
+        let machine = layer(json!({ "net": { "egress": "allowlist" } }));
+        let e = refused(
+            resolve_policy(&pool, &Layer::default(), &machine, 256 * MIB),
+            501,
+        );
+        assert_eq!(e, "egress allowlists arrive in M2 part 2");
+        // A machine that turns the network off is fine.
+        let machine = layer(json!({ "net": { "egress": "none" } }));
+        assert!(resolve_policy(&pool, &Layer::default(), &machine, 256 * MIB).is_ok());
+    }
+
+    #[test]
+    fn a_secret_is_refused_with_501() {
+        let mut pool = pool();
+        pool.secrets = vec!["g1".into()];
+        let machine = layer(json!({ "secrets": ["g1"] }));
+        let e = refused(
+            resolve_policy(&pool, &Layer::default(), &machine, 256 * MIB),
+            501,
+        );
+        assert_eq!(e, "secret grants arrive in M3");
+        let machine = layer(json!({ "secrets": [] }));
+        assert!(resolve_policy(&pool, &Layer::default(), &machine, 256 * MIB).is_ok());
+    }
+
+    #[test]
+    fn an_image_larger_than_disk_mb_is_refused_with_400() {
+        let machine = layer(json!({ "resources": { "diskMb": 256 } }));
+        assert!(resolve_policy(&pool(), &Layer::default(), &machine, 256 * MIB).is_ok());
+        let e = refused(
+            resolve_policy(&pool(), &Layer::default(), &machine, 300 * MIB),
+            400,
+        );
+        assert!(e.contains("300 MiB") && e.contains("diskMb 256"), "{e}");
+        let e = refused(
+            resolve_policy(&pool(), &Layer::default(), &machine, 256 * MIB + 1),
+            400,
+        );
+        assert!(e.contains("257 MiB"), "{e}");
+    }
 
     #[test]
     fn output_buffer_cuts_at_the_cap_and_fills_pieces() {

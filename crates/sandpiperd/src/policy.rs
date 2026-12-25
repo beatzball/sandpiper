@@ -89,10 +89,6 @@ fn within_ceiling(pool: &Policy, ceiling: &Policy) -> Result<(), Widening> {
 /// empty layer when the template has none. A file that does not parse
 /// fails the create with 500; it is never skipped. The caller checks
 /// `name` first, as `Manager::template_image` does.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Manager::create reads it from M2 part 1 task 4")
-)]
 pub fn template_layer(state: &Path, name: &str) -> Result<Layer, Error> {
     let file = format!("{name}.policy.json");
     let text = match fs::read_to_string(state.join("templates").join(&file)) {
