@@ -13,11 +13,13 @@
 //!   connects to each and sends a code made for this check; a canary counts
 //!   as reached only if that code arrives, so a stray connection from
 //!   elsewhere cannot fail a machine.
-//! - **Inside, reported by the guest agent:** a vsock socket is refused, and
-//!   no network interface is backed by a device. The probe must finish
-//!   cleanly and report every wall, or the check fails. This part trusts
-//!   the guest agent, which is the platform's own (DESIGN.md §4.4); the
-//!   record names these walls `guest:…`.
+//! - **Inside, reported by the guest agent:** a vsock socket is refused; no
+//!   network interface is backed by a device; and the probe runs in its
+//!   exec's own guest cgroup, where both `pids` limits, the exec's and the
+//!   one the machine's execs share, are the value the host asked for. The
+//!   probe must finish cleanly and report every wall, or the check fails.
+//!   This part trusts the guest agent, which is the platform's own
+//!   (DESIGN.md §4.4); the record names these walls `guest:…`.
 
 use std::fs;
 use std::io::{self, Read};
