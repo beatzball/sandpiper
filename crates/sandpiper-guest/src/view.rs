@@ -5,8 +5,10 @@
 //! clone of the guest's tree there with every mount under it: read-only for
 //! `read`, writable for `write`. Write wins over read. Only `deny` takes
 //! access away: each denied prefix is covered by an empty mount that no
-//! workload can open (§7). `/proc`, a fresh minimal `/dev` and a fresh
-//! `/dev/shm` of the exec's own are always in the view.
+//! workload can open (§7), and each directory between a `write` prefix
+//! and a cover is mounted onto itself, so a rename cannot move the cover.
+//! `/proc`, a fresh minimal `/dev` and a fresh `/dev/shm` of the exec's own
+//! are always in the view.
 //!
 //! [`View::plan`] runs in the agent, as root, before fork. It resolves every
 //! prefix through symlinks, checks each level against the level above
@@ -99,7 +101,8 @@ fn root_dir(path: &str) -> io::Result<()> {
 /// The view of one exec, planned: every mount made, none attached yet.
 pub struct View {
     /// In the order they are attached: the view's root, the prefixes
-    /// shallowest first, `/proc`, `/dev`, then the covers.
+    /// shallowest first, `/proc`, `/dev`, the pins shallowest first, then
+    /// the covers.
     mounts: Vec<Mount>,
     cwd: CString,
 }
@@ -127,6 +130,20 @@ impl View {
         mounts.push(Mount::made(proc, "/proc", true)?);
         mounts.extend(dev()?);
         for (path, cover) in &layout.denies {
+            if *cover == Cover::Make {
+                make_denied(path).map_err(context(format!("fs.deny {path:?}")))?;
+            }
+        }
+        // Each pin is its own directory mounted onto itself, writable, so
+        // the workload cannot rename or remove it and move a cover away.
+        // The cost: `rename` and `link` across a pinned directory fail with
+        // `EXDEV`, as across any mount.
+        for dir in &layout.pins {
+            let (tree, _) = clone_prefix(dir, WRITE)
+                .map_err(context(format!("{dir:?}, above a denied prefix")))?;
+            mounts.push(Mount::existing(tree, dir)?);
+        }
+        for (path, cover) in &layout.denies {
             let tree = match cover {
                 Cover::File => clone_tree(
                     libc::AT_FDCWD,
@@ -134,8 +151,7 @@ impl View {
                     libc::AT_SYMLINK_NOFOLLOW,
                     SEALED,
                 ),
-                Cover::Dir => tmpfs(&[(c"mode", c"000")], SEALED),
-                Cover::Make => make_denied(path).and_then(|()| tmpfs(&[(c"mode", c"000")], SEALED)),
+                Cover::Dir | Cover::Make => tmpfs(&[(c"mode", c"000")], SEALED),
             };
             let tree = tree.map_err(context(format!("fs.deny {path:?}")))?;
             mounts.push(Mount::found(tree, path)?);
@@ -242,6 +258,9 @@ enum At {
         steps: Vec<(CString, CString)>,
         dir: bool,
     },
+    /// A pinned directory, by its full path. It must be there: if it is
+    /// gone, it was moved since the plan, and the exec fails.
+    Existing(CString),
     /// A denied prefix, by its full path. Never made: one that is gone has
     /// nothing to hide.
     Found(CString),
@@ -260,6 +279,14 @@ impl Mount {
         Ok(Mount {
             tree,
             at: At::Made { steps, dir },
+        })
+    }
+
+    /// `tree`, attached at the directory `path`, which must be there.
+    fn existing(tree: OwnedFd, path: &str) -> io::Result<Mount> {
+        Ok(Mount {
+            tree,
+            at: At::Existing(cstring(&format!("{STAGING}{path}"))?),
         })
     }
 
@@ -300,6 +327,9 @@ impl At {
     /// missing; `None` for a denied prefix that is gone. Async-signal-safe.
     fn open(&self) -> io::Result<Option<OwnedFd>> {
         match self {
+            At::Existing(path) => {
+                open_nofollow(libc::AT_FDCWD, path, libc::O_PATH | libc::O_DIRECTORY).map(Some)
+            }
             At::Found(path) => match open_nofollow(libc::AT_FDCWD, path, libc::O_PATH) {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
                 r => r.map(Some),
@@ -570,6 +600,9 @@ enum Cover {
 struct Layout {
     /// Shallowest first.
     prefixes: Vec<(String, Access)>,
+    /// Each directory between a write prefix and a denied prefix under it,
+    /// shallowest first, mounted onto itself so it cannot be renamed.
+    pins: Vec<String>,
     denies: Vec<(String, Cover)>,
 }
 
@@ -602,7 +635,8 @@ impl Layout {
     /// view (under a prefix kept, under `/proc` or `/dev`, or above one of
     /// them) and not under another deny; one that does not exist is made
     /// only under a write prefix, and is dropped otherwise, as nothing is
-    /// there to hide and this exec cannot make it.
+    /// there to hide and this exec cannot make it. Each directory between a
+    /// write prefix and a cover under it is pinned.
     fn from_level(level: &Level) -> Layout {
         let fs = &level.fs;
         let within = |p: &str, list: &[&str]| list.iter().any(|q| under(p, q));
@@ -649,7 +683,30 @@ impl Layout {
             covered.push(p);
             denies.push((p.to_owned(), cover));
         }
-        Layout { prefixes, denies }
+        // A cover is a mount on the denied path alone: renaming a directory
+        // above it would move the cover away with it. A mount point cannot
+        // be renamed or removed in its namespace.
+        let mut pins: Vec<String> = Vec::new();
+        for (d, _) in &denies {
+            let Some(w) = writes.iter().find(|w| under(d, w)) else {
+                continue;
+            };
+            let mut dir = d.as_str();
+            while let Some((parent, _)) = dir.rsplit_once('/') {
+                if parent.is_empty() || parent == *w || !under(parent, w) {
+                    break;
+                }
+                pins.push(parent.to_owned());
+                dir = parent;
+            }
+        }
+        pins.sort_by(|a, b| depth(a).cmp(&depth(b)).then_with(|| a.cmp(b)));
+        pins.dedup();
+        Layout {
+            prefixes,
+            pins,
+            denies,
+        }
     }
 }
 
@@ -967,5 +1024,37 @@ mod tests {
             )),
             "{err}"
         );
+    }
+
+    /// A cover moves with its directory, so each directory between a write
+    /// prefix and a deny under it is pinned. Not under a read prefix, which
+    /// the workload cannot rename in, nor for a deny right under its prefix.
+    #[test]
+    fn the_parents_of_a_deny_under_a_write_prefix_are_pinned_shallowest_first() {
+        let t = scratch("pins", &["w/repo", "w/a", "ro/x"]);
+        fs::write(format!("{t}/w/repo/.env"), "").unwrap();
+        fs::write(format!("{t}/ro/x/key"), "").unwrap();
+        let w = format!("{t}/w");
+        let got = layout(vec![level(
+            &[&t],
+            &[&w],
+            &[
+                &format!("{t}/w/repo/.env"),
+                // Missing: made, with its missing parent.
+                &format!("{t}/w/a/b/hidden"),
+                &format!("{t}/w/top"),
+                &format!("{t}/ro/x/key"),
+            ],
+        )])
+        .unwrap();
+        assert_eq!(
+            got.pins,
+            vec![
+                format!("{t}/w/a"),
+                format!("{t}/w/repo"),
+                format!("{t}/w/a/b"),
+            ]
+        );
+        fs::remove_dir_all(&t).unwrap();
     }
 }
