@@ -382,6 +382,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandpiper-policy"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sandpiper-proto"
 version = "0.0.0"
 dependencies = [

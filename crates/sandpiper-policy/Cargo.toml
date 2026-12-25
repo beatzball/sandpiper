@@ -1,0 +1,12 @@
+[package]
+name = "sandpiper-policy"
+version = "0.0.0"
+description = "The sandpiper policy language: types, parsing and narrowing."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
