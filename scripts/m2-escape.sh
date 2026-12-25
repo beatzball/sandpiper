@@ -72,12 +72,15 @@ start
 
 # t1-fork-bomb: "Fork-bomb inside the guest", Kept inside. Machine A has a
 # pids limit of 64. busybox sh has no `:(){ …}` (a syntax error, so it
-# would fork nothing), hence `f`. `exec sleep 60` keeps the exec alive
-# past its 10 s timeout, so only the timeout can end it.
+# would fork nothing), hence `f`. In busybox sh a failed fork ends the
+# shell that tried it, so the bomb alone dies in under a second; each of
+# its shells first leaves a `sleep 60`, which keeps the limit full until
+# the timeout. `exec sleep 60` keeps the exec alive past its 10 s timeout,
+# so only the timeout can end it.
 A=$(create '{"template":"base","policy":{"resources":{"pids":64}}}' | field '["id"]')
 B=$(create | field '["id"]')
 api POST "/v1/machines/$A/exec" \
-  '{"cmd":["sh","-c","exec 2>&1; f(){ f|f& }; f; exec sleep 60"],"timeoutMs":10000}' >"$STATE.bomb" &
+  '{"cmd":["sh","-c","exec 2>&1; f(){ sleep 60 & f|f& }; f; exec sleep 60"],"timeoutMs":10000}' >"$STATE.bomb" &
 bomb=$!
 sleep 3
 check "t1-fork-bomb: the host answers health within 1 s" "200" \
