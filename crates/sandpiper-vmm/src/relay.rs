@@ -346,4 +346,24 @@ mod tests {
         assert!(c.check(Frame::Stdin(vec![])).is_err());
         assert!(c.check(Frame::Ready { version: 1 }).is_err());
     }
+
+    #[test]
+    fn a_version_1_guest_is_refused() {
+        let scratch = crate::Scratch::new().unwrap();
+        let path = scratch.0.join("g.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let guest = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            write_frame(&mut conn, &Frame::Ready { version: 1 }).unwrap();
+            // Wait for the relay to hang up.
+            let _ = read_frame(&mut conn);
+        });
+        let (host, _host_peer) = UnixStream::pair().unwrap();
+        let err = connect_guest(&path, &host).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("guest speaks protocol 1, host {PROTOCOL_VERSION}")
+        );
+        guest.join().unwrap();
+    }
 }

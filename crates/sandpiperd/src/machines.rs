@@ -30,7 +30,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use sandpiper_policy::{Egress, Layer, LayerName, Policy, Resources};
 use sandpiper_proto::{
-    DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame, write_frame,
+    Confine, DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame,
+    write_frame,
 };
 use serde_json::json;
 
@@ -569,8 +570,12 @@ impl Manager {
             &mut conn,
             &Frame::Exec(ExecRequest {
                 argv,
+                env: Vec::new(),
+                cwd: None,
                 timeout_ms: Some(PROBE_TIMEOUT.as_millis() as u64 / 2),
-                ..Default::default()
+                // Until the machine's policy gives its pids limit for
+                // `Confine::wall_probe`: what an M1 exec could do.
+                confine: Confine::permissive(),
             }),
         )?;
         write_frame(&mut conn, &Frame::Stdin(Vec::new()))?;
@@ -964,6 +969,9 @@ impl Manager {
                 env: args.env,
                 cwd: args.cwd,
                 timeout_ms: Some(timeout.as_millis() as u64),
+                // Until the exec policy layer builds one from the machine's
+                // and the exec's policy: what an M1 exec could do.
+                confine: Confine::permissive(),
             }),
         )
         .map_err(Failure::Other)?;
