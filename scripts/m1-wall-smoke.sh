@@ -59,7 +59,7 @@ for l in sys.stdin:
     e = json.loads(l)
     if e["type"] == "machine.checked": print(" ".join(e["walls"]))')
 check "every machine is wall-checked" \
-  "netns netns-devices cgroup uid guest:vsock guest:net-devices canary:host-loopback canary:host-lan canary:vmm-netns" "$walls"
+  "netns netns-devices cgroup uid guest:vsock guest:net-devices guest:pids-cgroup canary:host-loopback canary:host-lan canary:vmm-netns" "$walls"
 api DELETE "/v1/machines/$M" >/dev/null
 
 N=$(api POST /v1/machines '{"template":"node"}' | field '["id"]')

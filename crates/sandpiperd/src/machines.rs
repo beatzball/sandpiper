@@ -509,15 +509,18 @@ impl Manager {
             .collect();
         let canaries = walls::Canaries::open(&vmm).map_err(|e| format!("canaries: {e}"))?;
         let targets = canaries.targets().map_err(|e| format!("canaries: {e}"))?;
+        let pids = m.policy.resources.pids;
         let mut argv = vec![
             "/sandpiper/guest".to_owned(),
             "probe".to_owned(),
             "walls".to_owned(),
+            "--pids".to_owned(),
+            pids.to_string(),
             canaries.code.clone(),
         ];
         argv.extend(targets.iter().map(|(_, addr)| addr.clone()));
         let (out, exit) = self
-            .probe(m, argv)
+            .probe(m, argv, pids)
             .map_err(|e| format!("inside probe: {e}"))?;
         // Judged by the host, whatever the probe printed.
         match canaries.reached() {
@@ -535,7 +538,7 @@ impl Manager {
                 .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
                 .map(|rest| rest == "blocked")
         };
-        for want in ["vsock", "net-devices"] {
+        for want in ["vsock", "net-devices", "pids-cgroup"] {
             match line(want) {
                 Some(true) => passed.push(format!("guest:{want}")),
                 Some(false) => return Err(format!("{want} is open inside the guest")),
@@ -560,10 +563,11 @@ impl Manager {
     }
 
     /// Run a host command in the machine as a workload, outside the event
-    /// log, within [`PROBE_TIMEOUT`] in all. Returns its stdout (first
-    /// 64 KiB) and how it exited.
+    /// log, within [`PROBE_TIMEOUT`] in all, under `Confine::wall_probe`
+    /// with both `pids` limits `pids`. Returns its stdout (first 64 KiB) and
+    /// how it exited.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn probe(&self, m: &Machine, argv: Vec<String>) -> io::Result<(String, ExitStatus)> {
+    fn probe(&self, m: &Machine, argv: Vec<String>, pids: u32) -> io::Result<(String, ExitStatus)> {
         let mut conn = UnixStream::connect(m.relay())?;
         // One deadline for the whole exchange, on the host's clock: a guest
         // that trickles output cannot stretch it.
@@ -579,7 +583,7 @@ impl Manager {
                 // Never the machine's own: the probe must reach the network
                 // wall it tests and read what it inspects, whatever the
                 // machine's `fs` says.
-                confine: Confine::wall_probe(m.policy.resources.pids),
+                confine: Confine::wall_probe(pids),
             }),
         )?;
         write_frame(&mut conn, &Frame::Stdin(Vec::new()))?;

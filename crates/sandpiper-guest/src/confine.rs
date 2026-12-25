@@ -6,6 +6,7 @@
 //! Applied in the child between fork and exec. If any step fails the child
 //! never execs, so a guest kernel without seccomp fails closed.
 
+use std::fs::File;
 use std::io;
 
 use sandpiper_seccomp::{Filter, errno};
@@ -46,9 +47,22 @@ pub fn workload_filter() -> Vec<libc::sock_filter> {
         .build()
 }
 
-/// Runs in the forked child after the uid change, before exec. Only
-/// async-signal-safe calls (prctl, syscall).
-pub fn apply(filter: &[libc::sock_filter]) -> io::Result<()> {
+/// Runs in the forked child, as root, before exec. Only async-signal-safe
+/// calls (write, setgroups, setgid, setuid, prctl, syscall). In this order:
+/// join the exec's cgroup, which needs root, before the child can fork;
+/// drop supplementary groups, then the gid, then the uid; install the
+/// filter as the unprivileged uid.
+pub fn apply(cgroup_procs: &File, filter: &[libc::sock_filter]) -> io::Result<()> {
+    crate::cgroup::join(cgroup_procs)?;
+    // SAFETY: plain calls in the forked child; each result is checked.
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setgid(WORKLOAD_GID) != 0
+            || libc::setuid(WORKLOAD_UID) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
     sandpiper_seccomp::install(filter, false)
 }
 
@@ -114,12 +128,16 @@ pub fn probe(what: &str) -> i32 {
 ///   device (such as virtio-net). Software-only interfaces with nowhere to
 ///   send to, such as `lo` and the kernel's `dummy0`, do not count. If the
 ///   list cannot be read, the wall counts as open;
+/// - `pids-cgroup`: this probe runs in an exec's own cgroup, and both
+///   `pids` limits, the exec's and the machine's, are `pids`, the value the
+///   host asked for. A limit of `max`, or one that cannot be read, counts
+///   as open;
 /// - `canary ADDR`: a TCP connection to each of the host's canaries, which
 ///   sends `code` if it gets through. The host judges these by whether the
 ///   code reached its listener, not by what this prints.
 ///
 /// Exits 0 only if every line says `blocked`.
-pub fn probe_walls(code: &str, canaries: &[String]) -> i32 {
+pub fn probe_walls(pids: u32, code: &str, canaries: &[String]) -> i32 {
     use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -134,6 +152,7 @@ pub fn probe_walls(code: &str, canaries: &[String]) -> i32 {
             .any(|iface| iface.path().join("device").exists())
     });
     line("net-devices", matches!(backed, Ok(false)));
+    line("pids-cgroup", crate::cgroup::wall_holds(pids));
     for c in canaries {
         let reached = c.parse::<SocketAddr>().is_ok_and(|addr| {
             TcpStream::connect_timeout(&addr, Duration::from_secs(1))

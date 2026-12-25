@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cgroup::Pids;
 use crate::confine;
 use sandpiper_proto::{
     DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, GUEST_PORT, PROTOCOL_VERSION, read_frame,
@@ -28,14 +29,26 @@ type Writer = Arc<Mutex<File>>;
 
 pub fn serve() -> io::Result<()> {
     confine::mix_host_entropy()?;
+    // Without the pids cgroup the agent still answers, so the host learns
+    // why, but refuses every exec (`handle`).
+    let mut pids = match Pids::setup() {
+        Ok(pids) => Some(pids),
+        Err(e) => {
+            eprintln!("sandpiper-guest: no pids cgroup: {e}");
+            None
+        }
+    };
     let listener = vsock_listen(GUEST_PORT)?;
     loop {
         let conn = vsock_accept(&listener)?;
         // One exchange at a time is enough for M0; the host serialises.
-        if let Err(e) = handle(conn) {
+        if let Err(e) = handle(conn, pids.as_mut()) {
             eprintln!("sandpiper-guest: connection failed: {e}");
         }
         reap_orphans();
+        if let Some(pids) = &pids {
+            pids.sweep();
+        }
     }
 }
 
@@ -97,7 +110,10 @@ fn vsock_accept(listener: &OwnedFd) -> io::Result<File> {
 /// - two **pumps** forward stdout and stderr.
 ///
 /// This thread only watches: the child's exit, a host hang-up, the pumps.
-fn handle(conn: File) -> io::Result<()> {
+///
+/// No exec runs without its `pids` limits: with no pids cgroup, or limits
+/// that cannot be set, it is refused (fails closed).
+fn handle(conn: File, pids: Option<&mut Pids>) -> io::Result<()> {
     let mut reader = conn.try_clone()?;
     let conn_fd = conn.as_raw_fd();
     let writer: Writer = Arc::new(Mutex::new(conn));
@@ -119,24 +135,25 @@ fn handle(conn: File) -> io::Result<()> {
         None => return Ok(()),
     };
 
-    let mut child = match command(&req).spawn() {
+    let Some(pids) = pids else {
+        return refuse(&writer, "the guest kernel has no pids cgroup".into(), 126);
+    };
+    let cgroup_procs = match pids.prepare(req.confine.pids_machine, req.confine.pids_exec) {
+        Ok(procs) => procs,
+        Err(e) => return refuse(&writer, format!("cannot set the pids limits: {e}"), 126),
+    };
+    let mut child = match command(&req, cgroup_procs).spawn() {
         Ok(child) => child,
         Err(e) => {
-            send(
-                &writer,
-                &Frame::Error(format!("cannot start {:?}: {e}", req.argv.first())),
-            )?;
             let code = if e.kind() == io::ErrorKind::NotFound {
                 127
             } else {
                 126
             };
-            return send(
+            return refuse(
                 &writer,
-                &Frame::Exit(ExitStatus {
-                    code,
-                    ..Default::default()
-                }),
+                format!("cannot start {:?}: {e}", req.argv.first()),
+                code,
             );
         }
     };
@@ -196,6 +213,18 @@ fn handle(conn: File) -> io::Result<()> {
             stdout_truncated,
             stderr_truncated,
             timed_out,
+        }),
+    )
+}
+
+/// End an exchange whose command never started: `Error`, then `Exit`.
+fn refuse(writer: &Writer, error: String, code: i32) -> io::Result<()> {
+    send(writer, &Frame::Error(error))?;
+    send(
+        writer,
+        &Frame::Exit(ExitStatus {
+            code,
+            ..Default::default()
         }),
     )
 }
@@ -423,21 +452,24 @@ fn forward<R: Read>(
     }
 }
 
-fn command(req: &ExecRequest) -> Command {
+/// `cgroup_procs` is the exec's `cgroup.procs`, open for writing. The child
+/// joins that cgroup and drops to the workload uid itself, in `pre_exec`
+/// (`confine::apply`). std's own `uid` and `gid` are not used: std changes
+/// them before `pre_exec`, and joining the cgroup needs root.
+fn command(req: &ExecRequest, cgroup_procs: File) -> Command {
     let (program, args) = req
         .argv
         .split_first()
         .map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
     let filter = confine::workload_filter();
     let mut cmd = Command::new(program);
-    // std drops supplementary groups, then sets gid and uid, then runs the
-    // pre_exec hook, so the filter is installed by the unprivileged child.
-    cmd.uid(confine::WORKLOAD_UID).gid(confine::WORKLOAD_GID);
     // Its own process group, so a hang-up kills everything it started.
     cmd.process_group(0);
-    // SAFETY: `apply` makes only async-signal-safe calls (prctl).
+    // SAFETY: `apply` makes only async-signal-safe calls (write, setgroups,
+    // setgid, setuid, prctl, syscall). The descriptor is close-on-exec, so
+    // the workload never holds it.
     unsafe {
-        cmd.pre_exec(move || confine::apply(&filter));
+        cmd.pre_exec(move || confine::apply(&cgroup_procs, &filter));
     }
     cmd.args(args)
         .env_clear()
