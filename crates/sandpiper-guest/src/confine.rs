@@ -33,11 +33,11 @@ const AF_TSIU: libc::c_int = 48;
 ///
 /// - `socket(AF_VSOCK, …)` fails with `EAFNOSUPPORT`: vsock is the host
 ///   channel, reserved for the agent;
-/// - `socket` with a TSI family ([`AF_TSI`], [`AF_TSI6`], [`AF_TSIU`])
-///   fails with `EACCES`, in every exec. A TSI socket opens an internet
-///   socket and a vsock socket inside the kernel, so it would go around
-///   the vsock rule above and the `no_net` rule below. Sandpiper turns TSI
-///   off, so nothing needs these families;
+/// - `socket` and `socketpair` with a TSI family ([`AF_TSI`], [`AF_TSI6`],
+///   [`AF_TSIU`]) fail with `EACCES`, in every exec. A TSI socket opens an
+///   internet socket and a vsock socket inside the kernel, so it would go
+///   around the vsock rule above and the `no_net` rule below. Sandpiper
+///   turns TSI off, so nothing needs these families;
 /// - `io_uring_setup` fails with `ENOSYS`, because io_uring can open sockets
 ///   without passing through the `socket` syscall;
 /// - no namespaces: a user namespace would hand a workload capabilities
@@ -61,14 +61,16 @@ pub fn workload_filter(no_net: bool) -> Vec<libc::sock_filter> {
             libc::AF_VSOCK as u32,
             errno(libc::EAFNOSUPPORT),
         )
-        .deny_arg0_eq(libc::SYS_socket, AF_TSI as u32, errno(libc::EACCES))
-        .deny_arg0_eq(libc::SYS_socket, AF_TSI6 as u32, errno(libc::EACCES))
-        .deny_arg0_eq(libc::SYS_socket, AF_TSIU as u32, errno(libc::EACCES))
         .deny(libc::SYS_io_uring_setup, errno(libc::ENOSYS))
         .deny_namespaces()
         .deny(libc::SYS_ptrace, errno(libc::EPERM))
         .deny(libc::SYS_process_vm_readv, errno(libc::EPERM))
         .deny(libc::SYS_process_vm_writev, errno(libc::EPERM));
+    for nr in [libc::SYS_socket, libc::SYS_socketpair] {
+        for family in [AF_TSI, AF_TSI6, AF_TSIU] {
+            f = f.deny_arg0_eq(nr, family as u32, errno(libc::EACCES));
+        }
+    }
     if no_net {
         for family in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
             f = f.deny_arg0_eq(libc::SYS_socket, family as u32, errno(libc::EACCES));
@@ -295,11 +297,17 @@ mod tests {
     fn tsi_families_are_refused_in_every_exec() {
         for no_net in [false, true] {
             let f = workload_filter(no_net);
-            let socket = |family: i32| simulate(&f, None, libc::SYS_socket, family as u64);
-            for family in [AF_TSI, AF_TSI6, AF_TSIU] {
-                assert_eq!(socket(family), errno(libc::EACCES), "family {family}");
+            for nr in [libc::SYS_socket, libc::SYS_socketpair] {
+                let call = |family: i32| simulate(&f, None, nr, family as u64);
+                for family in [AF_TSI, AF_TSI6, AF_TSIU] {
+                    assert_eq!(
+                        call(family),
+                        errno(libc::EACCES),
+                        "syscall {nr}, family {family}"
+                    );
+                }
+                assert_eq!(call(libc::AF_UNIX), RET_ALLOW, "syscall {nr}");
             }
-            assert_eq!(socket(libc::AF_UNIX), RET_ALLOW);
         }
     }
 }
