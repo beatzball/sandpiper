@@ -1,6 +1,7 @@
 //! The in-guest part of the first wall (DESIGN.md §4.4): every workload runs
 //! as an unprivileged uid, with no new privileges, under a seccomp filter
-//! that refuses vsock sockets, io_uring, namespaces and tracing, in the
+//! that refuses vsock sockets, io_uring, namespaces and tracing, and also
+//! internet sockets for an exec that narrows egress to `none`, in the
 //! filesystem view of its exec (`view`, §7). Root inside the guest is kept
 //! for the guest agent.
 //!
@@ -32,11 +33,15 @@ pub const WORKLOAD_GID: u32 = 1000;
 ///   workload left running by one exec from reaching a later one: they
 ///   share a uid, so `/proc/<pid>/mem`, `pidfd_getfd` and signals still
 ///   work. Work at different trust levels runs in separate machines
-///   (DESIGN.md §7.2).
+///   (DESIGN.md §7.2);
+/// - with `no_net`, `socket(AF_INET, …)`, `AF_INET6` and `AF_PACKET` fail
+///   with `EACCES`, for an exec whose `egress: none` is narrower than its
+///   machine's (§7.1). `AF_UNIX` stays allowed. Loopback goes too, because
+///   it is an internet socket.
 ///
 /// Everything else is allowed; M2's in-guest confinement narrows further.
-pub fn workload_filter() -> Vec<libc::sock_filter> {
-    Filter::new()
+pub fn workload_filter(no_net: bool) -> Vec<libc::sock_filter> {
+    let mut f = Filter::new()
         .deny_arg0_eq(
             libc::SYS_socket,
             libc::AF_VSOCK as u32,
@@ -46,8 +51,13 @@ pub fn workload_filter() -> Vec<libc::sock_filter> {
         .deny_namespaces()
         .deny(libc::SYS_ptrace, errno(libc::EPERM))
         .deny(libc::SYS_process_vm_readv, errno(libc::EPERM))
-        .deny(libc::SYS_process_vm_writev, errno(libc::EPERM))
-        .build()
+        .deny(libc::SYS_process_vm_writev, errno(libc::EPERM));
+    if no_net {
+        for family in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
+            f = f.deny_arg0_eq(libc::SYS_socket, family as u32, errno(libc::EACCES));
+        }
+    }
+    f.build()
 }
 
 /// Runs in the forked child, as root, before exec. Only async-signal-safe
@@ -86,6 +96,16 @@ pub fn probe(what: &str) -> i32 {
                 }
                 fd < 0
             }
+            "inet" => {
+                let v4 = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                let v6 = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
+                for fd in [v4, v6] {
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                }
+                v4 < 0 && v6 < 0
+            }
             "io_uring" => {
                 let mut params = [0u8; 120]; // struct io_uring_params
                 let fd = libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr());
@@ -116,7 +136,7 @@ pub fn probe(what: &str) -> i32 {
             "root" => libc::geteuid() != 0,
             _ => {
                 eprintln!(
-                    "unknown probe {what:?}; known: vsock, io_uring, userns, clone-userns, ptrace, root"
+                    "unknown probe {what:?}; known: vsock, inet, io_uring, userns, clone-userns, ptrace, root"
                 );
                 return 2;
             }
@@ -212,7 +232,7 @@ mod tests {
 
     #[test]
     fn workload_filter_holds_each_wall() {
-        let f = workload_filter();
+        let f = workload_filter(false);
         let s = |nr, a| simulate(&f, None, nr, a);
         assert_eq!(
             s(libc::SYS_socket, libc::AF_VSOCK as u64),
@@ -228,5 +248,25 @@ mod tests {
         assert_eq!(s(libc::SYS_clone, libc::SIGCHLD as u64), RET_ALLOW);
         assert_eq!(s(libc::SYS_ptrace, 0), errno(libc::EPERM));
         assert_eq!(s(libc::SYS_openat, 0), RET_ALLOW);
+    }
+
+    #[test]
+    fn no_net_refuses_internet_sockets_and_keeps_unix_ones() {
+        let socket = |no_net, family: i32| {
+            simulate(
+                &workload_filter(no_net),
+                None,
+                libc::SYS_socket,
+                family as u64,
+            )
+        };
+        for family in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
+            assert_eq!(socket(true, family), errno(libc::EACCES));
+            assert_eq!(socket(false, family), RET_ALLOW);
+        }
+        assert_eq!(socket(true, libc::AF_UNIX), RET_ALLOW);
+        assert_eq!(socket(false, libc::AF_UNIX), RET_ALLOW);
+        // The other walls still hold.
+        assert_eq!(socket(true, libc::AF_VSOCK), errno(libc::EAFNOSUPPORT));
     }
 }

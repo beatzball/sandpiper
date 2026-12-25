@@ -489,7 +489,7 @@ fn command(req: &ExecRequest, view: View, cgroup_procs: File) -> Command {
         .argv
         .split_first()
         .map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
-    let filter = confine::workload_filter();
+    let filter = confine::workload_filter(req.confine.no_net);
     let mut cmd = Command::new(program);
     // Its own process group, so a hang-up kills everything it started.
     cmd.process_group(0);
