@@ -41,10 +41,10 @@ impl Pids {
     }
 
     /// Before fork: set the machine's limit on `workloads`, make this exec's
-    /// cgroup with its own limit, and return its `cgroup.procs`, open for
-    /// writing, for [`join`].
-    pub fn prepare(&mut self, pids_machine: u32, pids_exec: u32) -> io::Result<File> {
+    /// cgroup with its own limit, and open what [`join`] needs.
+    pub fn prepare(&mut self, pids_machine: u32, pids_exec: u32) -> io::Result<ExecCgroup> {
         write(&format!("{WORKLOADS}/pids.max"), pids_machine)?;
+        let machine_current = File::open(format!("{WORKLOADS}/pids.current"))?;
         let dir = format!("{WORKLOADS}/exec-{}", self.next);
         self.next += 1;
         make_dir(&dir)?;
@@ -56,7 +56,11 @@ impl Pids {
         if procs.is_err() {
             let _ = fs::remove_dir(&dir);
         }
-        procs
+        Ok(ExecCgroup {
+            procs: procs?,
+            machine_current,
+            machine_max: pids_machine,
+        })
     }
 
     /// Remove every exec cgroup that no process is in any more. One that
@@ -74,14 +78,51 @@ impl Pids {
     }
 }
 
+/// One exec's cgroup, as the forked child needs it.
+pub struct ExecCgroup {
+    /// The exec's `cgroup.procs`, open for writing.
+    procs: File,
+    /// `workloads/pids.current`, open for reading.
+    machine_current: File,
+    /// The machine's limit, as written to `workloads/pids.max`.
+    machine_max: u32,
+}
+
 /// In the forked child, as root, before it can fork: move the child into
-/// the cgroup whose `cgroup.procs` is `procs`. Only async-signal-safe calls.
-pub fn join(procs: &File) -> io::Result<()> {
+/// its exec's cgroup, and fail with `EAGAIN` if that put the machine over
+/// its limit. The kernel holds `pids.max` on fork, not on a move, so this
+/// holds it, as a fork would. It moves first and counts after: the count
+/// then includes the child, and no other fork can take its place unseen. A
+/// count that cannot be read fails too. Only async-signal-safe calls, and no
+/// allocation.
+pub fn join(cgroup: &ExecCgroup) -> io::Result<()> {
     // SAFETY: write of a static buffer to a descriptor the caller holds open.
-    match unsafe { libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) } {
-        1 => Ok(()),
-        n if n < 0 => Err(io::Error::last_os_error()),
-        _ => Err(io::ErrorKind::WriteZero.into()),
+    match unsafe { libc::write(cgroup.procs.as_raw_fd(), b"0".as_ptr().cast(), 1) } {
+        1 => {}
+        n if n < 0 => return Err(io::Error::last_os_error()),
+        _ => return Err(io::ErrorKind::WriteZero.into()),
+    }
+    let mut buf = [0u8; 16];
+    // SAFETY: pread into a buffer of the length given, from a descriptor the
+    // caller holds open.
+    let n = unsafe {
+        libc::pread(
+            cgroup.machine_current.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    };
+    let Ok(n) = usize::try_from(n) else {
+        return Err(io::Error::last_os_error());
+    };
+    let tasks = std::str::from_utf8(&buf[..n])
+        .ok()
+        .and_then(|s| s.trim_end().parse::<u32>().ok());
+    if tasks.is_some_and(|tasks| tasks <= cgroup.machine_max) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::EAGAIN))
     }
 }
 
@@ -171,6 +212,46 @@ fn write(path: &str, value: impl std::fmt::Display) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// An [`ExecCgroup`] over plain files, in place of the kernel's.
+    fn stand_in(machine_current: &str, machine_max: u32) -> ExecCgroup {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let file = |content: &str| {
+            let name = format!(
+                "sandpiper-cgroup-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(name);
+            fs::write(&path, content).unwrap();
+            let file = OpenOptions::new().read(true).write(true).open(&path);
+            fs::remove_file(&path).unwrap();
+            file.unwrap()
+        };
+        ExecCgroup {
+            procs: file(""),
+            machine_current: file(machine_current),
+            machine_max,
+        }
+    }
+
+    #[test]
+    fn join_fits_a_machine_up_to_its_limit() {
+        // The count already holds the child: at the limit, it took the last
+        // place.
+        for current in ["1\n", "7\n", "8\n"] {
+            assert!(join(&stand_in(current, 8)).is_ok(), "{current:?}");
+        }
+    }
+
+    #[test]
+    fn join_refuses_a_move_that_put_the_machine_over_its_limit() {
+        for current in ["9\n", "1025\n", "", "max\n"] {
+            let e = join(&stand_in(current, 8)).expect_err(current);
+            assert_eq!(e.raw_os_error(), Some(libc::EAGAIN), "{current:?}");
+        }
+    }
 
     #[test]
     fn exec_cgroup_reads_the_unified_line() {

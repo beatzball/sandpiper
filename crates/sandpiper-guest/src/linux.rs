@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cgroup::Pids;
+use crate::cgroup::{ExecCgroup, Pids};
 use crate::confine;
 use crate::view::{self, View};
 use sandpiper_proto::{
@@ -162,11 +162,15 @@ fn handle(conn: File, pids: Option<&mut Pids>, views: bool) -> io::Result<()> {
             );
         }
     };
-    let cgroup_procs = match pids.prepare(req.confine.pids_machine, req.confine.pids_exec) {
-        Ok(procs) => procs,
+    // If the agent is PID 1, something an earlier exec left running may have
+    // exited since the last reap. It counts against the machine's pids limit
+    // until it is reaped.
+    reap_orphans();
+    let cgroup = match pids.prepare(req.confine.pids_machine, req.confine.pids_exec) {
+        Ok(cgroup) => cgroup,
         Err(e) => return refuse(&writer, format!("cannot set the pids limits: {e}"), 126),
     };
-    let mut child = match command(&req, view, cgroup_procs).spawn() {
+    let mut child = match command(&req, view, cgroup).spawn() {
         Ok(child) => child,
         Err(e) => {
             let code = if e.kind() == io::ErrorKind::NotFound {
@@ -174,9 +178,14 @@ fn handle(conn: File, pids: Option<&mut Pids>, views: bool) -> io::Result<()> {
             } else {
                 126
             };
+            // How `cgroup::join`, like fork, says there is no room.
+            let why = match e.raw_os_error() {
+                Some(libc::EAGAIN) => ": the machine may be at its pids limit",
+                _ => "",
+            };
             return refuse(
                 &writer,
-                format!("cannot start {:?}: {e}", req.argv.first()),
+                format!("cannot start {:?}: {e}{why}", req.argv.first()),
                 code,
             );
         }
@@ -476,15 +485,14 @@ fn forward<R: Read>(
     }
 }
 
-/// `cgroup_procs` is the exec's `cgroup.procs`, open for writing. The child
-/// enters its filesystem view, joins that cgroup, drops to the workload uid
-/// and enters its working directory itself, in `pre_exec`
-/// (`confine::apply`). std's own `uid`, `gid` and `current_dir` are not
-/// used: std applies them before `pre_exec`, entering the view and joining
-/// the cgroup need root, and the working directory is the view's. The
-/// command drops the view, closing the agent's tree descriptors, when it is
-/// dropped after the fork.
-fn command(req: &ExecRequest, view: View, cgroup_procs: File) -> Command {
+/// `cgroup` is the exec's cgroup. The child enters its filesystem view, joins
+/// that cgroup, drops to the workload uid and enters its working directory
+/// itself, in `pre_exec` (`confine::apply`). std's own `uid`, `gid` and
+/// `current_dir` are not used: std applies them before `pre_exec`, entering
+/// the view and joining the cgroup need root, and the working directory is
+/// the view's. The command drops the view, closing the agent's tree
+/// descriptors, when it is dropped after the fork.
+fn command(req: &ExecRequest, view: View, cgroup: ExecCgroup) -> Command {
     let (program, args) = req
         .argv
         .split_first()
@@ -495,11 +503,11 @@ fn command(req: &ExecRequest, view: View, cgroup_procs: File) -> Command {
     cmd.process_group(0);
     // SAFETY: `apply` makes only async-signal-safe calls (unshare, mount,
     // openat2, mkdirat, mknodat, move_mount, chdir, pivot_root, umount2,
-    // close, write, setgroups, setgid, setuid, prctl, syscall) and does not
-    // allocate. Every descriptor it uses is close-on-exec, so the workload
-    // never holds one.
+    // close, write, pread, setgroups, setgid, setuid, prctl, syscall) and
+    // does not allocate. Every descriptor it uses is close-on-exec, so the
+    // workload never holds one.
     unsafe {
-        cmd.pre_exec(move || confine::apply(&view, &cgroup_procs, &filter));
+        cmd.pre_exec(move || confine::apply(&view, &cgroup, &filter));
     }
     cmd.args(args)
         .env_clear()
@@ -514,8 +522,8 @@ fn command(req: &ExecRequest, view: View, cgroup_procs: File) -> Command {
 /// Reap orphaned processes. The agent may be PID 1, so anything a command
 /// left behind is reparented here and must be waited for.
 fn reap_orphans() {
-    // SAFETY: waitpid with WNOHANG on any child; called only between
-    // exchanges, when no `Child` handle of ours is outstanding.
+    // SAFETY: waitpid with WNOHANG on any child; called only when no `Child`
+    // handle of ours is outstanding.
     while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
 }
 
