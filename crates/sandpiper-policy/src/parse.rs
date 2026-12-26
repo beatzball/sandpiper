@@ -6,6 +6,9 @@
 use std::fmt;
 use std::net::Ipv6Addr;
 
+use serde::Serialize;
+use serde_json::Value;
+
 use crate::{Layer, NetRule, Policy};
 
 /// Most entries in any one list: each `fs` list, `net.allow` and `secrets`.
@@ -32,9 +35,9 @@ const FLOORS: [(&str, u64); 7] = [
 /// A layer or policy that does not parse, or a value that breaks a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
-    /// Where the bad value is, such as `fs.write[2]`. Empty when the text is
-    /// not JSON of the right shape; the reason then names the field and the
-    /// line.
+    /// Where the bad value is, such as `fs.write[2]`. Empty when the whole
+    /// text is at fault: it is not an object, or it does not parse, and the
+    /// reason then names the field and the line.
     pub path: String,
     pub reason: String,
 }
@@ -71,6 +74,7 @@ impl Layer {
     /// Parses one layer from JSON, then normalises and checks every value.
     pub fn parse(text: &str) -> Result<Layer, ParseError> {
         let mut layer: Layer = serde_json::from_str(text).map_err(ParseError::shape)?;
+        check_shape(text, &layer)?;
         layer.normalise()?;
         Ok(layer)
     }
@@ -112,6 +116,7 @@ impl Policy {
     /// value.
     pub fn parse(text: &str) -> Result<Policy, ParseError> {
         let mut policy: Policy = serde_json::from_str(text).map_err(ParseError::shape)?;
+        check_shape(text, &policy)?;
         policy.normalise()?;
         Ok(policy)
     }
@@ -133,6 +138,50 @@ impl Policy {
             Some(t.exec_max_ms),
         ])
     }
+}
+
+/// Refuses the shapes that serde reads and §7 does not have: a list where an
+/// object belongs (a derived struct also reads from a list, by field
+/// position, past `deny_unknown_fields`), `null` for a field that may be left
+/// out, and `{"none": null}` for `"none"`.
+///
+/// `typed` is what the typed parse made of `text`, before any value is
+/// normalised. Written out again it has the only accepted shape, so a new
+/// field or struct needs nothing here. The typed parse must come first: it
+/// refuses a key given twice, which a [`Value`] would drop.
+fn check_shape(text: &str, typed: &impl Serialize) -> Result<(), ParseError> {
+    let given: Value = serde_json::from_str(text).map_err(ParseError::shape)?;
+    let want = serde_json::to_value(typed).map_err(ParseError::shape)?;
+    same_shape(&given, &want, "")
+}
+
+/// Compares the two from `at` down, and names the first difference in shape.
+fn same_shape(given: &Value, want: &Value, at: &str) -> Result<(), ParseError> {
+    let reason = match (given, want) {
+        (Value::Null, _) => "must not be null; leave the field out instead",
+        (Value::Object(given), Value::Object(want)) => {
+            for (key, value) in given {
+                let at = if at.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{at}.{key}")
+                };
+                // Only a field given as `null` is not written out again.
+                same_shape(value, want.get(key).unwrap_or(&Value::Null), &at)?;
+            }
+            return Ok(());
+        }
+        (Value::Array(given), Value::Array(want)) => {
+            for (i, (given, want)) in given.iter().zip(want).enumerate() {
+                same_shape(given, want, &format!("{at}[{i}]"))?;
+            }
+            return Ok(());
+        }
+        (_, Value::Object(_)) => "must be an object",
+        (Value::Object(_), _) => "must be a string",
+        _ => return Ok(()),
+    };
+    Err(ParseError::at(at, reason))
 }
 
 fn entries(n: usize, at: &str) -> Result<(), ParseError> {
@@ -464,6 +513,128 @@ mod tests {
     fn egress_open_is_refused() {
         let e = layer_err(json!({ "net": { "egress": "open" } }));
         assert!(e.reason.contains("open"), "{e}");
+    }
+
+    #[test]
+    fn egress_written_as_an_object_is_refused() {
+        for name in ["none", "allowlist"] {
+            let e = layer_err(json!({ "net": { "egress": { name: null } } }));
+            assert_refused(&e, "net.egress", "string");
+        }
+        let mut v = full();
+        v["net"]["egress"] = json!({ "none": null });
+        let e = Policy::parse(&v.to_string()).unwrap_err();
+        assert_refused(&e, "net.egress", "string");
+    }
+
+    #[test]
+    fn layer_refuses_a_list_where_an_object_belongs() {
+        for (v, at) in [
+            (json!([]), ""),
+            (json!({ "fs": [] }), "fs"),
+            (json!({ "fs": [["/work"]] }), "fs"),
+            (json!({ "net": [] }), "net"),
+            (
+                json!({ "net": { "allow": [["a.com", 80]] } }),
+                "net.allow[0]",
+            ),
+            (json!({ "resources": [2] }), "resources"),
+            (json!({ "time": [1000] }), "time"),
+        ] {
+            let e = layer(v.clone()).expect_err(&v.to_string());
+            assert_refused(&e, at, "object");
+        }
+    }
+
+    #[test]
+    fn policy_refuses_a_list_where_an_object_belongs() {
+        // Each list holds the values of one struct, in field order.
+        for (pointer, at, list) in [
+            ("/fs", "fs", json!([["/"], ["/tmp"], []])),
+            ("/net", "net", json!(["none", [], false])),
+            (
+                "/net/allow/0",
+                "net.allow[0]",
+                json!(["a.com", 80, ["GET"], "/"]),
+            ),
+            ("/resources", "resources", json!([2, 1024, 4096, 1024])),
+            ("/time", "time", json!([600000, 3600000, 300000])),
+        ] {
+            let mut v = full();
+            *v.pointer_mut(pointer).unwrap() = list;
+            let e = Policy::parse(&v.to_string()).expect_err(at);
+            assert_refused(&e, at, "object");
+        }
+        let v = full();
+        let whole = json!([v["fs"], v["net"], v["secrets"], v["resources"], v["time"]]);
+        let e = Policy::parse(&whole.to_string()).unwrap_err();
+        assert_refused(&e, "", "object");
+    }
+
+    /// Only a field left out inherits (§7.1). A `null` is not left out.
+    #[test]
+    fn null_is_refused_for_every_field_that_may_be_left_out() {
+        for at in [
+            "fs",
+            "fs.read",
+            "fs.write",
+            "fs.deny",
+            "net",
+            "net.egress",
+            "net.allow",
+            "net.expose",
+            "secrets",
+            "resources",
+            "resources.cpus",
+            "resources.memoryMb",
+            "resources.diskMb",
+            "resources.pids",
+            "time",
+            "time.idleMs",
+            "time.maxMs",
+            "time.execMaxMs",
+        ] {
+            let v = match at.split_once('.') {
+                Some((section, field)) => json!({ section: { field: null } }),
+                None => json!({ at: null }),
+            };
+            assert_refused(&layer_err(v), at, "null");
+        }
+        for field in ["port", "methods", "pathPrefix"] {
+            let at = format!("net.allow[0].{field}");
+            let e = rule(json!({ "host": "a.com", field: null })).expect_err(field);
+            assert_refused(&e, &at, "null");
+            let mut v = full();
+            v["net"]["allow"][0][field] = Value::Null;
+            let e = Policy::parse(&v.to_string()).expect_err(field);
+            assert_refused(&e, &at, "null");
+        }
+    }
+
+    #[test]
+    fn empty_objects_and_lists_still_parse() {
+        let v = json!({
+            "fs": { "read": [] },
+            "net": { "allow": [] },
+            "secrets": [],
+            "resources": {},
+            "time": {}
+        });
+        assert_eq!(serde_json::to_value(layer(v.clone()).unwrap()).unwrap(), v);
+    }
+
+    /// The shape check reads the text again as a [`Value`], which keeps the
+    /// last of two equal keys. The typed parse runs first and refuses them.
+    #[test]
+    fn a_key_given_twice_is_refused() {
+        for text in [
+            r#"{"fs":{},"fs":{}}"#,
+            r#"{"fs":{"write":[],"write":["/work"]}}"#,
+            r#"{"net":{"allow":[{"host":"a.com","host":"b.com"}]}}"#,
+        ] {
+            let e = Layer::parse(text).expect_err(text);
+            assert!(e.reason.contains("duplicate field"), "{e}");
+        }
     }
 
     #[test]
