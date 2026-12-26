@@ -48,7 +48,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sandpiper_proto::{
-    DEFAULT_OUTPUT_CAP, ExecRequest, Frame, GUEST_PORT, PROTOCOL_VERSION, read_frame, write_frame,
+    Confine, DEFAULT_OUTPUT_CAP, ExecRequest, Frame, GUEST_PORT, PROTOCOL_VERSION, read_frame,
+    write_frame,
 };
 
 /// Where the guest agent lives inside every rootfs.
@@ -770,7 +771,10 @@ fn exchange(
         &mut conn,
         &Frame::Exec(ExecRequest {
             argv: o.argv.clone(),
-            ..Default::default()
+            env: Vec::new(),
+            cwd: None,
+            timeout_ms: None,
+            confine: Confine::permissive(),
         }),
     )?;
 

@@ -48,8 +48,9 @@ try {
 host's `MachineInfo`. `client.machine(id)` gets a handle for an existing
 machine without an HTTP request. A handle has `id`, `info()`, `destroy()`,
 `exec()`, and `execStream()`. `info()` returns the current host state,
-including `destroyed` or `failed` after a machine ends. `expiresAt` and
-`idleMs` are present only while the host keeps the machine in memory.
+including `destroyed` or `failed` after a machine ends. `expiresAt`,
+`idleMs` and `policy` are present only while the host keeps the machine in
+memory.
 
 `client.health()` returns `{ ok, reason? }`: whether the host can start
 machines.
@@ -91,6 +92,44 @@ clean end of the stream before a terminal event counts as a drop. It gives
 up after `maxRetries` failed reconnects in a row (default 10; a received
 event resets the count) and throws `ConnectionError`; the command still runs
 on the host.
+
+## Policy
+
+A policy says what a machine may touch: paths, network, secrets, resources
+and time. Policies stack in layers: the host's pool, the template, the
+machine, and one command. Each layer can only narrow the one above it
+([DESIGN.md §7](https://github.com/beatzball/sandpiper/blob/main/DESIGN.md)).
+
+Pass a machine layer to `createMachine()` and an exec layer to `exec()` or
+`execStream()`. Every field is optional. A field left out keeps the value of
+the layer above.
+
+```ts
+const { machine, info } = await client.createMachine({
+  template: 'node',
+  policy: { fs: { write: ['/work'] }, resources: { cpus: 1 } },
+});
+console.log(info.policy?.resources.pids); // the resolved value
+
+await machine.exec(['npm', 'test'], {
+  cwd: '/work',
+  policy: { fs: { write: ['/work/out'] }, resources: { pids: 64 } },
+});
+```
+
+- A layer wider than the one above is a 400 `SandpiperError`. Its message
+  names the layer and the field, for example
+  `exec layer widens resources.pids: 4096 is not within 1024`.
+- An exec layer may narrow only `fs`, `resources.pids`, `time.execMaxMs`
+  and `net.egress`. The host refuses the other fields there.
+- `ttl` is the short form of `policy.time.idleMs` and `maxMs`, and
+  `timeoutMs` of `policy.time.execMaxMs`. Give one form, not both: both is
+  a 400.
+- `MachineInfo.policy` and the `machine.created` event carry the resolved
+  `Policy`, with every field given.
+- A host can refuse with a 501 what it cannot enforce yet, such as
+  `net.egress: 'allowlist'` or `secrets`. A host without policies refuses
+  `policy` as an unknown field.
 
 ## Events
 

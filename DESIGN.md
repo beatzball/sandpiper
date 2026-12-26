@@ -189,13 +189,16 @@ plane over mutual TLS.
     process's own network namespace, which catches TSI), and a
     `socket(AF_VSOCK, …)` call, which must be refused. A probe fails if any
     connection **reaches a canary**, judged on the host side, never from what
-    the guest reports. Two inside results are reported by the guest agent
-    itself: the vsock refusal and "no device-backed network interface". They
-    trust the platform's own agent (a trusted template in M1, the platform
-    layer from M3), and the record names them `guest:…`. Against a hostile
-    guest, the host's own checks hold: the namespace and its devices, the
-    cgroup, the uid and the canaries. Blocked paths use reject rules, so probes return at
-    once and do not cost boot time.
+    the guest reports. Three inside results are reported by the guest agent
+    itself: the vsock refusal, "no device-backed network interface", and the
+    `pids` cgroup (the probe runs in its exec's own guest cgroup, and both
+    limits, the exec's and the one the machine's execs share, are the value
+    the host asked for). They trust the platform's own agent (a trusted
+    template in M1, the platform layer from M3), and the record names them
+    `guest:…`. Against a hostile guest, the host's own checks hold: the
+    namespace and its devices, the cgroup, the uid and the canaries. Blocked
+    paths use reject rules, so probes return at once and do not cost boot
+    time.
   - **Outside checks:** the machine's namespace, tap (if any), cgroup and
     TSI setting are the ones its policy asks for. sandpiper keeps its
     firewall rules in its own nftables table and compares a hash of it.
@@ -429,6 +432,12 @@ interface NetRule {
 }
 ```
 
+Each exec sees the filesystem through its own mount namespace, built by the
+guest agent from `fs` (§4.4). `/proc`, a minimal `/dev` (`null`, `zero`,
+`full`, `random`, `urandom`, `tty`) and a private `/dev/shm` for that exec
+are always in the view, whatever `fs` says. Write wins over read: a `read`
+prefix under a `write` prefix stays writable. Only `deny` takes access away.
+
 ### 7.1 Layers, and narrowing only
 
 Policies stack. Each layer can only **narrow** the one above it, never widen:
@@ -480,6 +489,12 @@ Be honest about the second wall: processes in one guest can still share state
 machine's single network identity at the egress proxy. Per-exec narrowing is
 **defence in depth, not a trust boundary.** Work at different trust levels runs
 in **separate machines**. Egress is attributed to the machine, not to the exec.
+
+So an exec can narrow egress only to `none`: its `socket` calls with
+`AF_INET`, `AF_INET6` and `AF_PACKET` are then refused, loopback included.
+Every exec is refused `socket` and `socketpair` with the guest kernel's TSI
+families (`AF_TSI`, `AF_TSI6`, `AF_TSIU`), which would go around this rule
+and the vsock rule (§4.4).
 
 Every attack and its result — blocked, kept inside, narrowed, or left to the
 operator — is listed in `docs/threats.md`.

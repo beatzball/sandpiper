@@ -14,6 +14,7 @@ publish = false
 wall-tests = []
 
 [dependencies]
+sandpiper-policy.workspace = true
 sandpiper-proto.workspace = true
 libc.workspace = true
 serde.workspace = true

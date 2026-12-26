@@ -132,8 +132,12 @@ check "  ...leaves nothing running" "" "$(pgrep -f "sandpiper-vmm boot.*$M")"
 M=$(create '{"template":"base","ttl":{"idleMs":1500}}' | field '["id"]')
 sleep 3
 check "idle TTL destroys"       "idle TTL reached" "$(api GET "/v1/machines/$M" | field '["reason"]')"
-M=$(create '{"template":"base","ttl":{"maxMs":2500}}' | field '["id"]')
-check "max TTL ends a running exec" "|exec.failed" "$(run_in "$M" '{"cmd":["sleep","10"]}')"
+# The max TTL counts from create, so the boot and the wall check use it up
+# too: about 5 s on a nested dev VM, and a create waits at most 10 s for
+# each. So maxMs is longer than any create that succeeds, and the exec
+# sleeps well past it.
+M=$(create '{"template":"base","ttl":{"maxMs":30000}}' | field '["id"]')
+check "max TTL ends a running exec" "|exec.failed" "$(run_in "$M" '{"cmd":["sleep","60"]}')"
 curl -s --max-time 10 -H "Authorization: Bearer $TOKEN" "$URL/v1/events?machine=$M" >/dev/null
 check "  ...and the machine" "max TTL reached" "$(api GET "/v1/machines/$M" | field '["reason"]')"
 

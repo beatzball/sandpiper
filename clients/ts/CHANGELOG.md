@@ -8,6 +8,12 @@ version can break the API.
 To release: replace "unreleased" with the date (YYYY-MM-DD), commit, then
 push the `client-v<version>` tag. See "Releases" in the README.
 
+## Unreleased
+
+- `policy` on `createMachine()` and `exec()`: a `PolicyLayer` that narrows
+  the host's policy (§7.1). `MachineInfo` and `machine.created` carry the
+  resolved `Policy`; `ttl` and `timeoutMs` stay as short forms.
+
 ## 0.1.0 - unreleased
 
 First public release.

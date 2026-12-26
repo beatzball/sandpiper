@@ -146,6 +146,12 @@ sudo install -m 0644 packaging/sandpiperd.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now sandpiperd
 ```
 
+Images built before M2 part 1 have a guest agent that speaks protocol 1.
+The host agent speaks protocol 2 and refuses them: a machine from such an
+image fails at boot with `guest speaks protocol 1, host 2`. Rebuild every
+template with `scripts/m1-image.sh` (and `TEMPLATE=node
+scripts/m1-image.sh`), then install the images again.
+
 The host agent refuses to start if SMT (hyper-threading) is on, or if any
 file in `/sys/devices/system/cpu/vulnerabilities/` starts with
 `Vulnerable` (DESIGN.md §12). Turn SMT off with `nosmt` on the kernel
@@ -159,6 +165,50 @@ it every 10 s. If another program changes it, `GET /v1/health` reports why
 and no new machine starts until the host agent is restarted. Every machine
 is wall-checked before it is handed out; a machine that fails is
 `failed`, with the reason in its events.
+
+The host agent's flags set the most any machine may have (DESIGN.md
+§7.1): read anywhere, write under `/tmp` and `/work`, no host on the
+network, `--cpus` CPUs, `--mem` MiB of memory, a disk of at most 4096 MiB,
+1024 processes, 15 min idle, 4 h in all and 1 h per exec.
+
+`--pool-policy PATH` names the pool file, the top layer of every machine's
+policy. It is a complete policy, in the JSON shape of DESIGN.md §7, with
+every field given. It can only narrow the flags, on every field **except
+`net.allow`**. The flags allow no host, so for `net.allow` the pool file is
+the top of the stack: the hosts it lists are the most any machine may
+reach. A file that does not parse, or that widens the flags, stops the
+host agent at start with the reason. Without `--pool-policy`, the pool is
+what the flags allow, with `egress: "none"`. Under systemd, add the flag to
+`ExecStart` with `sudo systemctl edit sandpiperd`. A pool file:
+
+```json
+{
+  "fs": { "read": ["/"], "write": ["/tmp", "/work"], "deny": [] },
+  "net": { "egress": "none", "allow": [], "expose": false },
+  "secrets": [],
+  "resources": { "cpus": 1, "memoryMb": 512, "diskMb": 1024, "pids": 512 },
+  "time": { "idleMs": 600000, "maxMs": 3600000, "execMaxMs": 600000 }
+}
+```
+
+Keep `egress: "none"` until M2 part 2: a machine whose policy allows a
+network is refused with `egress allowlists arrive in M2 part 2`. A create
+is also refused when the template image is larger than `diskMb`.
+
+A template may have a policy file beside its image,
+`<state>/templates/<name>.policy.json` (here
+`/var/lib/sandpiper/templates/node.policy.json`). It is one layer: any
+field may be left out, and a field left out keeps the pool's value. It can
+only narrow the pool. The host agent reads it at every create. A file that
+does not parse fails the create with 500; one that widens the pool fails
+it with 400. A template file:
+
+```json
+{
+  "resources": { "pids": 256 },
+  "time": { "execMaxMs": 300000 }
+}
+```
 
 The API listens on `127.0.0.1:7171`. Its token is in
 `/var/lib/sandpiper/token` (root only). Try it:
