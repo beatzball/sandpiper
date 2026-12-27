@@ -104,11 +104,7 @@ impl Rules {
     /// The name that a connection to `ip` is for. A rule must cover that name
     /// and `port`.
     pub fn target(&self, ip: Ipv4Addr, port: u16) -> Result<&str, Reason> {
-        let name = ip
-            .to_bits()
-            .checked_sub(FIRST_ADDRESS.to_bits())
-            .and_then(|offset| self.names.get(offset as usize))
-            .ok_or(Reason::LiteralAddress)?;
+        let name = self.host(ip).ok_or(Reason::LiteralAddress)?;
         let allowed = self
             .rules
             .iter()
@@ -118,6 +114,12 @@ impl Rules {
         } else {
             Err(Reason::PortNotAllowed)
         }
+    }
+
+    /// The name that the made-up address `ip` stands for, on any port.
+    pub fn host(&self, ip: Ipv4Addr) -> Option<&str> {
+        let offset = ip.to_bits().checked_sub(FIRST_ADDRESS.to_bits())?;
+        self.names.get(offset as usize).map(String::as_str)
     }
 
     /// The address of `host`, which gets the next free one the first time.

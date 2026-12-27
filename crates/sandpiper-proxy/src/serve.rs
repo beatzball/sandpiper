@@ -405,7 +405,7 @@ struct About {
     kind: Kind,
     host: Option<String>,
     port: Option<u16>,
-    /// The upstream address. Before a name is known, the guest's target.
+    /// The upstream address, or the guest's target if it stands for no name.
     address: Option<Ipv4Addr>,
 }
 
@@ -601,9 +601,12 @@ impl Machine {
         let port = target.port();
         about.port = Some(port);
         about.address = Some(*target.ip());
+        if let Some(host) = self.rules.borrow().host(*target.ip()) {
+            // The made-up address of a name means nothing to a reader.
+            about.host = Some(host.to_owned());
+            about.address = None;
+        }
         let name = self.rules.borrow().target(*target.ip(), port)?.to_owned();
-        about.host = Some(name.clone());
-        about.address = None;
 
         let (start, sni) = timeout(HELLO_TIME, read_hello(guest, hello::parse))
             .await
@@ -1215,15 +1218,19 @@ mod tests {
     #[test]
     fn a_wrong_target_is_denied_before_a_byte_is_read() {
         let (setup, guest, upstream) = Setup::with_machine(&[HOST], false);
-        for (ip, port, reason) in [
-            (Ipv4Addr::new(1, 1, 1, 1), 443, Reason::LiteralAddress),
-            (FIRST, upstream.port() ^ 1, Reason::PortNotAllowed),
+        let literal = Ipv4Addr::new(1, 1, 1, 1);
+        let other_port = upstream.port() ^ 1;
+        for (ip, port, reason, host, address) in [
+            (literal, 443, Reason::LiteralAddress, None, Some(literal)),
+            // The event names the host, not its made-up address.
+            (FIRST, other_port, Reason::PortNotAllowed, Some(HOST), None),
         ] {
             setup.target.set(ip, port);
             // Sends nothing.
             let stream = guest.connect();
             let denied = setup.assert_denied(reason);
-            assert_eq!((denied.address, denied.port), (Some(ip), Some(port)));
+            assert_eq!(denied.host.as_deref(), host);
+            assert_eq!((denied.address, denied.port), (address, Some(port)));
             // Only in the probe phase.
             assert_eq!(denied.verdict, None);
             assert_closed(stream);
