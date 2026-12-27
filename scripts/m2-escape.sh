@@ -33,9 +33,15 @@ OWN=11.255.255.254
 # that the attack has something to reach.
 META=169.254.169.254
 LINK=sp-test0
+# A far side that sends without end and reads only the hello: a namespace of
+# its own, with a global address that only this host has a route to.
+FAR=11.255.255.253
+FAR_NS=m2-escape-far
+FAR_LINK=m2-escape-far
 fails=0
 daemon=
 stub=
+far=
 canaries=()
 
 check() { # name, expected, actual
@@ -63,9 +69,14 @@ cleanup() {
     # sudo and, under it, nc
     sudo kill "$c" $(pgrep -P "$c") 2>/dev/null
   done
+  # sudo and, under it, python3
+  [ -n "$far" ] && sudo kill "$far" $(pgrep -P "$far") 2>/dev/null
   sudo ip link del "$LINK" 2>/dev/null
+  # Its route goes with it.
+  sudo ip link del "$FAR_LINK" 2>/dev/null
+  sudo ip netns del "$FAR_NS" 2>/dev/null
   sudo rm -rf "$STATE" "$STATE.log" "$STATE.bomb" "$STATE.dns" "$STATE.probe.js" "$STATE.pool.json" \
-    "$STATE.events" "$STATE.other" "$STATE.listen" "$STATE.hold" \
+    "$STATE.events" "$STATE.other" "$STATE.listen" "$STATE.hold" "$STATE.stall" \
     "$STATE.loopback" "$STATE.lan" "$STATE.host" "$STATE.metadata"
 }
 trap cleanup EXIT
@@ -413,6 +424,33 @@ const jobs = {
     });
     return 'all closed';
   },
+  // Opens `count` connections that send without end and read nothing. Says
+  // "stalled" when no byte has moved on any of them for 2 s, and holds them for
+  // `ms` more. Then, how many are still open.
+  stall: async (name, count, ms) => {
+    const host = await address(name), junk = Buffer.alloc(65536);
+    // One hello for all: the far side never answers it.
+    const hello = await new Promise((done) => {
+      const once = new Duplex({ read() {}, write: (c, e, cb) => { done(c); cb(); } });
+      tls.connect({ socket: once, servername: name }).on('error', () => {});
+    });
+    let open = 0, moved = Date.now();
+    const sockets = Array.from({ length: Number(count) }, () => {
+      // With no 'data' listener, node stops reading after its first buffer.
+      const s = net.connect({ host, port: 443 }, () => { open++; s.write(hello); more(); });
+      const more = () => { moved = Date.now(); while (s.write(junk)); };
+      s.on('drain', more);
+      s.on('error', () => {});
+      s.on('close', () => { open--; });
+      return s;
+    });
+    while (Date.now() - moved < 2000) await sleep(100);
+    console.log('stalled');
+    await sleep(Number(ms));
+    const left = open;
+    sockets.forEach((s) => s.destroy());
+    return `${left} open`;
+  },
   // `count` packets of random bytes to the resolver.
   garbage: async (server, count) => {
     const s = dgram.createSocket('udp4');
@@ -442,9 +480,32 @@ sudo ip link del "$LINK" 2>/dev/null
 sudo ip link add "$LINK" type dummy && sudo ip addr add "$OWN/32" dev "$LINK" &&
   sudo ip addr add "$META/32" dev "$LINK" && sudo ip link set "$LINK" up || give_up "cannot add $LINK"
 
+sudo ip link del "$FAR_LINK" 2>/dev/null
+sudo ip netns del "$FAR_NS" 2>/dev/null
+# The addresses of the link are from a block for documentation.
+sudo ip netns add "$FAR_NS" &&
+  sudo ip link add "$FAR_LINK" type veth peer name far netns "$FAR_NS" &&
+  sudo ip addr add 198.51.100.1/30 dev "$FAR_LINK" && sudo ip link set "$FAR_LINK" up &&
+  sudo ip -n "$FAR_NS" addr add 198.51.100.2/30 dev far && sudo ip -n "$FAR_NS" link set far up &&
+  sudo ip -n "$FAR_NS" link set lo up && sudo ip -n "$FAR_NS" addr add "$FAR/32" dev lo &&
+  sudo ip route add "$FAR/32" via 198.51.100.2 || give_up "cannot make the far side"
+sudo ip netns exec "$FAR_NS" python3 -I -c '
+import socket, sys, threading
+def serve(connection):
+    try:
+        connection.recv(65536)
+        while True:
+            connection.sendall(bytes(65536))
+    except OSError:
+        pass
+server = socket.create_server((sys.argv[1], 443), backlog=256)
+while True:
+    threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()' "$FAR" &
+far=$!
+
 answers=(--answer "own.test.example=$OWN" --answer "lan.test.example=$LAN"
   --answer "public.test.example=$PUBLIC" --answer azure.test.example=168.63.129.16
-  --answer peer.test.example=100.64.0.2)
+  --answer peer.test.example=100.64.0.2 --answer "far.test.example=$FAR")
 : >"$STATE.dns"
 start_stub
 
@@ -702,6 +763,26 @@ check "t2-proxy-exhaust: the proxy has a memory limit" "1" \
   "$([ "$(sudo cat "$group/memory.max")" -gt 0 ] 2>/dev/null && echo 1 || echo 0)"
 check "t2-proxy-exhaust: it stayed under it" "1" \
   "$([ "$(sudo cat "$group/memory.peak")" -lt "$(sudo cat "$group/memory.max")" ] && echo 1 || echo 0)"
+check "  ...with nothing killed for memory" "0" "$(sudo awk '$1 == "oom_kill" { print $2 }' "$group/memory.events")"
+check "  ...and it is the same process" "$pid" "$(proxy_pid)"
+
+# The same row, for memory. X fills 128 connections in both directions, and
+# neither it nor the far side reads. Every byte that waits in the proxy counts
+# against the one memory limit that all machines share, so X must stay inside
+# the part of it that the host agent adds for one machine: 64 MiB.
+used() { sudo cat "$group/memory.current"; }
+before=$(used)
+probe_start "$X" "$STATE.stall" stall,far.test.example,128,8000
+staller=$!
+after=$(used)
+echo "     the proxy uses $((before >> 10)) KiB, and $((after >> 10)) KiB with the full machine"
+result=$(probe "$B" get,example.com | of get,example.com)
+check "t2-proxy-exhaust: a machine with 128 connections that nobody reads stays inside its 64 MiB" "1" \
+  "$([ $((after - before)) -lt $((64 << 20)) ] && echo 1 || echo 0)"
+check "  ...and another machine connects" "200" "$result"
+check "  ...while they are held" "1" "$(kill -0 "$staller" 2>/dev/null && echo 1 || echo 0)"
+wait "$staller"
+check "  ...all 128 of them" "128 open" "$(output <"$STATE.stall" | of stall,far.test.example,128,8000)"
 check "  ...with nothing killed for memory" "0" "$(sudo awk '$1 == "oom_kill" { print $2 }' "$group/memory.events")"
 check "  ...and it is the same process" "$pid" "$(proxy_pid)"
 api DELETE "/v1/machines/$X" >/dev/null
