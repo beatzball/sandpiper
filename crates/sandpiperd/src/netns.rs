@@ -129,8 +129,7 @@ fn request(name: &str) -> libc::ifreq {
 
 pub use machine::{Counters, Net, TAP};
 
-/// The namespace of one allowlist machine. Nothing watches its rules yet, so
-/// what only the watch uses is marked as not used.
+/// The namespace of one allowlist machine.
 mod machine {
     use super::*;
     use std::fs;
@@ -272,7 +271,6 @@ mod machine {
 
         /// Whether the table still holds the rules it was made with. An
         /// error means it could not be read, or is gone.
-        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 16"))]
         pub fn intact(&self) -> io::Result<bool> {
             Ok(self.listing()? == self.baseline)
         }
@@ -283,7 +281,6 @@ mod machine {
         }
 
         /// Take the machine's link down: nothing passes from then on.
-        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 16"))]
         pub fn link_down(&self) -> io::Result<()> {
             inside(self.ns.as_fd(), || Interface::open(TAP)?.set_up(false))
         }

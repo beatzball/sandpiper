@@ -1,7 +1,8 @@
 //! sandpiper's own nftables table (DESIGN.md §7.3), Linux only. It is the
-//! second layer behind "no network device": traffic to or from a machine's
-//! interface (named `sp-…`, from M2) is refused, so a device attached by
-//! mistake still reaches nothing. No other table is touched.
+//! second layer behind the machine's own walls: a machine's tap (`sp-0`)
+//! stays in the machine's own namespace, and traffic to or from any `sp-…`
+//! interface in the host's is refused, so a device attached there by mistake
+//! reaches nothing. No other table is touched.
 //!
 //! The table also limits the egress proxy's own uid. The proxy connects only
 //! to globally reachable addresses (§7.3); if its own check has a bug, these
@@ -9,7 +10,8 @@
 //!
 //! The host agent installs the table at start and compares it with what it
 //! installed on a timer. If another program changed or flushed it, the host
-//! agent stops starting machines (DESIGN.md §4.2).
+//! agent stops starting machines and takes down the links of running ones
+//! (DESIGN.md §4.2).
 
 use std::io::{self, Write};
 use std::net::SocketAddrV4;

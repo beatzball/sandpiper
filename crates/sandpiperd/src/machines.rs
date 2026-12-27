@@ -60,9 +60,16 @@ pub const UID_BASE: u32 = 1_900_000_000;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the inside wall probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often the firewall table is compared with what was installed.
+/// How often the firewall tables, the host's and each machine's, are compared
+/// with what was installed.
 #[cfg(target_os = "linux")]
 const FIREWALL_CHECK: Duration = Duration::from_secs(10);
+/// Why a machine stops when its own table changed (§4.2).
+#[cfg(target_os = "linux")]
+const TABLE_CHANGED: &str = "its firewall table changed";
+/// The reason in `net.down` when the host's table changed.
+#[cfg(target_os = "linux")]
+const HOST_TABLE_CHANGED: &str = "the host firewall table changed";
 /// How long an exec waits for the relay's Ready. Longer than boot: a busy
 /// guest answers only after its previous exchange is done.
 const EXEC_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -299,6 +306,8 @@ struct Link {
     net: Net,
     /// Held over each report, so that no packet is reported twice.
     seen: Mutex<Counters>,
+    /// Whether the last look at the table could not read it.
+    unreadable: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -314,6 +323,21 @@ impl Link {
             records.write("net.dropped", data);
         }
         *seen = now;
+    }
+}
+
+/// Whether a look at a machine's table counts as a change (§4.2). Other
+/// rules count at once. A look that could not read the table, gone or not,
+/// counts only the second time in a row; `unreadable` keeps that between
+/// looks.
+#[cfg(any(target_os = "linux", test))]
+fn counts_as_changed(look: &io::Result<bool>, unreadable: &AtomicBool) -> bool {
+    match look {
+        Ok(same) => {
+            unreadable.store(false, Ordering::SeqCst);
+            !same
+        }
+        Err(_) => unreadable.swap(true, Ordering::SeqCst),
     }
 }
 
@@ -484,17 +508,24 @@ impl Manager {
             thread::Builder::new()
                 .name("firewall-watch".into())
                 .spawn(move || {
+                    let mut host_changed = false;
                     loop {
                         thread::sleep(FIREWALL_CHECK);
                         let Some(m) = watch.upgrade() else { return };
-                        let problem = match crate::firewall::listing() {
-                            Ok(now) if now == installed => continue,
-                            Ok(_) => "another program changed the sandpiper firewall table".into(),
-                            Err(e) => e.to_string(),
-                        };
-                        eprintln!("sandpiperd: ALERT: {problem}; no new machines will start");
-                        *m.degraded.lock().expect("degraded lock") = Some(problem);
-                        return;
+                        if !host_changed {
+                            let problem = match crate::firewall::listing() {
+                                Ok(now) if now == installed => None,
+                                Ok(_) => Some(
+                                    "another program changed the sandpiper firewall table".into(),
+                                ),
+                                Err(e) => Some(e.to_string()),
+                            };
+                            if let Some(problem) = problem {
+                                host_changed = true;
+                                m.degrade(problem);
+                            }
+                        }
+                        m.check_tables();
                     }
                 })
                 .expect("spawn thread");
@@ -515,6 +546,82 @@ impl Manager {
             })
             .expect("spawn thread");
         Ok(m)
+    }
+
+    /// The host's table is not as installed (§4.2): from now on no machine
+    /// starts, and no machine keeps its network.
+    #[cfg(target_os = "linux")]
+    fn degrade(&self, problem: String) {
+        eprintln!(
+            "sandpiperd: ALERT: {problem}; no new machines will start, and running ones lose their network"
+        );
+        // Set before the list is taken: a create whose machine is not in it
+        // yet sees this after `activate`.
+        *self.degraded.lock().expect("degraded lock") = Some(problem);
+        let all = self.all_machines();
+        thread::scope(|s| {
+            for m in &all {
+                s.spawn(|| self.cut_network(m, HOST_TABLE_CHANGED));
+            }
+        });
+    }
+
+    /// Take a machine's network away, and say so in a last `net.down` event.
+    /// The machine goes on.
+    #[cfg(target_os = "linux")]
+    fn cut_network(&self, m: &Machine, reason: &str) {
+        // Held to the end: a destroy takes the link before it records the
+        // machine's end, so `net.down` cannot follow that.
+        let link = m.link.lock().expect("link lock");
+        let Some(link) = &*link else { return };
+        self.take_link_down(&m.id, link);
+        // None: a destroy is ending the records itself.
+        if let Some(records) = self.records.close(&m.id, RECORD_SETTLE) {
+            link.report(&records);
+            records.write_last("net.down", json!({"reason": reason}));
+        }
+    }
+
+    /// The link first, then the proxy lets go of the machine.
+    #[cfg(target_os = "linux")]
+    fn take_link_down(&self, id: &str, link: &Link) {
+        if let Err(e) = link.net.link_down() {
+            eprintln!("sandpiperd: ALERT: machine {id}: its link did not go down: {e}");
+        }
+        self.unserve(id);
+    }
+
+    /// Stop, as failed, each running machine whose own table changed (§4.2).
+    #[cfg(target_os = "linux")]
+    fn check_tables(self: &Arc<Self>) {
+        for m in self.all_machines() {
+            if m.state() != State::Running {
+                continue;
+            }
+            // Not held over the look: a destroy must not wait for `nft`.
+            let Some(link) = m.link.lock().expect("link lock").clone() else {
+                continue;
+            };
+            let look = link.net.intact();
+            if !counts_as_changed(&look, &link.unreadable) {
+                continue;
+            }
+            let found = look.err().map(|e| format!(": {e}")).unwrap_or_default();
+            eprintln!(
+                "sandpiperd: ALERT: machine {}: {TABLE_CHANGED}{found}",
+                m.id
+            );
+            self.take_link_down(&m.id, &link);
+            // On its own thread: a slow stop must not hold up the watch.
+            let manager = Arc::clone(self);
+            thread::spawn(move || manager.destroy_machine(&m, TABLE_CHANGED, true));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn all_machines(&self) -> Vec<Arc<Machine>> {
+        let machines = self.machines.lock().expect("machines lock");
+        machines.values().cloned().collect()
     }
 
     #[cfg(target_os = "linux")]
@@ -661,6 +768,7 @@ impl Manager {
         Ok(Arc::new(Link {
             net,
             seen: Mutex::default(),
+            unreadable: AtomicBool::new(false),
         }))
     }
 
@@ -841,7 +949,22 @@ impl Manager {
         }
         // The wall check passed. An error means that the proxy restarted
         // during it, and no longer serves this machine.
-        if allowlist && let Err(e) = self.activate(&id) {
+        let activated = if allowlist {
+            self.activate(&id)
+        } else {
+            Ok(())
+        };
+        // The host's table changed during this create: the watch may have
+        // looked before this machine had its link (§4.2). Ask again, so that
+        // no create ends with a live one.
+        // A copy, so that the lock is not held over a destroy.
+        let degraded = self.degraded.lock().expect("degraded lock").clone();
+        if allowlist && let Some(problem) = degraded {
+            let reason = format!("this host is degraded: {problem}");
+            self.destroy_machine(&machine, &reason, true);
+            return Err(Error::new(503, reason));
+        }
+        if let Err(e) = activated {
             let reason = format!("machine failed to start: {e}");
             self.destroy_machine(&machine, &reason, true);
             return Err(Error::new(500, reason));
@@ -2207,12 +2330,23 @@ mod record {
         /// Append one `net.*` event, within the log quota. True once it is in
         /// the log. A spent quota or a failed append stops the machine.
         pub fn write(&self, kind: &str, data: Value) -> bool {
+            self.append(kind, data, false)
+        }
+
+        /// [`Self::write`] and [`Self::seal`] in one step: no event can come
+        /// between this one and the seal.
+        pub fn write_last(&self, kind: &str, data: Value) -> bool {
+            self.append(kind, data, true)
+        }
+
+        fn append(&self, kind: &str, data: Value, last: bool) -> bool {
             let size = kind.len() + data.to_string().len();
             let why = {
-                let sealed = self.sealed.lock().expect("records lock");
+                let mut sealed = self.sealed.lock().expect("records lock");
                 if *sealed {
                     return false;
                 }
+                *sealed = last;
                 if !self.owner.charge(size) {
                     OVER_QUOTA
                 } else {
@@ -2938,6 +3072,16 @@ mod record {
         }
 
         #[test]
+        fn no_record_follows_the_last_one() {
+            let w = World::new();
+            let (a, records) = w.open("a");
+            assert!(records.write_last("net.down", json!({"reason": "r"})));
+            assert!(!records.write("net.dropped", json!({"udp": 1})));
+            assert_eq!(w.read("a"), [("net.down".into(), json!({"reason": "r"}))]);
+            assert!(stops(&a).is_empty());
+        }
+
+        #[test]
         fn the_seal_waits_for_an_append_in_progress() {
             let w = World::new();
             let (a, records) = w.open("a");
@@ -2955,6 +3099,22 @@ mod record {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_table_counts_as_changed_at_once_or_after_two_failed_reads() {
+        let failed = AtomicBool::new(false);
+        let unread = || Err(io::Error::other("nft failed"));
+        let look = |seen: io::Result<bool>| counts_as_changed(&seen, &failed);
+        // Other rules count at once.
+        assert!(!look(Ok(true)));
+        assert!(look(Ok(false)));
+        // One failed read does not, and a good one forgets it.
+        assert!(!look(unread()));
+        assert!(!look(Ok(true)));
+        assert!(!look(unread()));
+        // The second in a row does.
+        assert!(look(unread()));
+    }
+
     #[cfg(target_os = "linux")]
     use sandpiper_proxy::control::{Kind, Spent, ToHost};
     #[cfg(target_os = "linux")]
