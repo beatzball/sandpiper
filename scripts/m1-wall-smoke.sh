@@ -12,7 +12,7 @@ cargo build -q --release -p sandpiper-vmm -p sandpiperd -p sandpiper-proxy || ex
 cargo build -q --release --target-dir target/wall-tests \
   -p sandpiper-vmm -p sandpiperd -p sandpiper-proxy --features sandpiper-vmm/wall-tests,sandpiperd/wall-tests || exit 1
 
-STATE=$(mktemp -d /var/tmp/sandpiperd-walls.XXXXXX)
+STATE=$(mktemp -d /var/tmp/sandpiperd-walls.XXXXXX) || exit 1
 PORT=17181
 URL=http://127.0.0.1:$PORT
 fails=0
@@ -34,7 +34,7 @@ start() { # [env...] BIN_DIR
   TOKEN=$(sudo cat "$STATE/token")
 }
 stop() { sudo kill -TERM "$(pgrep -P "$daemon" -x sandpiperd || echo "$daemon")" 2>/dev/null; wait "$daemon" 2>/dev/null; daemon=; }
-cleanup() { [ -n "$daemon" ] && stop; sudo nft delete table inet sandpiper 2>/dev/null; sudo rm -rf "$STATE" "$STATE".*; }
+cleanup() { [ -n "$daemon" ] && stop; sudo nft delete table inet sandpiper 2>/dev/null; sudo rm -rf "$STATE" "$STATE.log" "$STATE.pool.json"; }
 trap cleanup EXIT
 
 api() {
