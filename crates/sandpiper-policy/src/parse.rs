@@ -169,10 +169,11 @@ fn paths(list: &mut [String], at: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// Drops `.` and empty components, so `//work/./a/` becomes `/work/a`. A
-/// `..` component is refused: it cannot be resolved without the guest's
-/// symlinks, which the guest agent resolves at apply time (§7.1).
-fn path(p: &str) -> Result<String, String> {
+/// Normalises an absolute guest path. It drops `.` and empty components, so
+/// `//work/./a/` becomes `/work/a`. A `..` component is refused: it cannot be
+/// resolved without the guest's symlinks, which the guest agent resolves at
+/// apply time (§7.1). The host agent also calls it on an exec's `cwd`.
+pub fn path(p: &str) -> Result<String, String> {
     if p.len() > MAX_PATH {
         return Err(format!("is longer than {MAX_PATH} bytes"));
     }

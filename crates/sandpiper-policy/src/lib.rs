@@ -22,7 +22,7 @@ mod narrow;
 mod parse;
 
 pub use narrow::{Error, LayerName, Widening, check, check_fs, host_under, resolve, under};
-pub use parse::ParseError;
+pub use parse::{ParseError, path as normalise_path};
 
 /// A complete policy: every field is given (§7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

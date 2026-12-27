@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use sandpiper_policy::{Egress, Fs, Layer, LayerName, Policy, Resources, under};
+use sandpiper_policy::{Egress, Fs, Layer, LayerName, Policy, Resources, normalise_path, under};
 use sandpiper_proto::{
     Confine, DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame,
     write_frame,
@@ -1364,7 +1364,9 @@ impl ExecPlan {
 
 /// Resolves an exec layer against its machine's policy (§7.1) and builds
 /// the guest's `Confine` from the result. A widening layer, or a `cwd`
-/// outside the exec's `fs`, is refused with 400.
+/// outside the exec's `fs`, is refused with 400. The `cwd` is compared as a
+/// normalised path, like the `fs` prefixes, and a relative one from `/`; the
+/// guest gets it as given.
 fn resolve_exec(
     template_fs: &Fs,
     machine: &Policy,
@@ -1373,18 +1375,8 @@ fn resolve_exec(
 ) -> Result<ExecPlan> {
     let policy = sandpiper_policy::resolve(machine, &[(LayerName::Exec, exec)])
         .map_err(|e| Error::new(400, e.to_string()))?;
-    if let Some(cwd) = cwd
-        && !policy
-            .fs
-            .read
-            .iter()
-            .chain(&policy.fs.write)
-            .any(|p| under(cwd, p))
-    {
-        return Err(Error::new(
-            400,
-            format!("cwd {cwd:?} is not under an fs.read or fs.write prefix of the exec's policy"),
-        ));
+    if let Some(cwd) = cwd {
+        check_cwd(cwd, &policy.fs)?;
     }
     let confine = Confine {
         // Top first. The template level holds what no workload wrote.
@@ -1399,6 +1391,31 @@ fn resolve_exec(
         no_net: policy.net.egress == Egress::None && machine.net.egress == Egress::Allowlist,
     };
     Ok(ExecPlan { policy, confine })
+}
+
+/// Refuses a `cwd` that is not in the view of `fs`: it must be under a
+/// `read` or `write` prefix, and not under a `deny` prefix, which wins (§7).
+/// The guest starts at `/`, so a relative `cwd` is read from there.
+fn check_cwd(cwd: &str, fs: &Fs) -> Result<()> {
+    let path = if cwd.is_empty() || cwd.starts_with('/') {
+        normalise_path(cwd)
+    } else {
+        normalise_path(&format!("/{cwd}"))
+    };
+    let path = path.map_err(|reason| Error::new(400, format!("cwd {reason}")))?;
+    if fs.deny.iter().any(|p| under(&path, p)) {
+        return Err(Error::new(
+            400,
+            format!("cwd {cwd:?} is under an fs.deny prefix of the exec's policy"),
+        ));
+    }
+    if !fs.read.iter().chain(&fs.write).any(|p| under(&path, p)) {
+        return Err(Error::new(
+            400,
+            format!("cwd {cwd:?} is not under an fs.read or fs.write prefix of the exec's policy"),
+        ));
+    }
+    Ok(())
 }
 
 fn confine_fs(fs: &Fs) -> sandpiper_proto::Fs {
@@ -1829,6 +1846,73 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    #[test]
+    fn a_cwd_with_a_dot_dot_component_is_refused_with_400() {
+        let m = machine(json!({}), json!({}));
+        let exec = json!({ "fs": { "read": ["/usr"], "write": ["/work"] } });
+        for cwd in ["/work/../etc", "/usr/..", "/work/a/.."] {
+            let e = refused(exec_plan(&m, exec.clone(), Some(cwd)), 400);
+            assert!(e.starts_with("cwd holds a `..` component"), "{e}");
+            assert!(e.contains(&format!("{cwd:?}")), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_odd_spelling_of_a_listed_cwd_is_accepted() {
+        let m = machine(json!({}), json!({}));
+        let exec = json!({ "fs": { "read": ["/work"], "write": [] } });
+        for cwd in ["//work", "/./work", "/work/", "/work//a/./b"] {
+            assert!(exec_plan(&m, exec.clone(), Some(cwd)).is_ok(), "{cwd}");
+        }
+    }
+
+    /// The guest starts at `/`, so the check reads a relative `cwd` from
+    /// there too.
+    #[test]
+    fn a_relative_cwd_is_checked_as_if_it_started_at_the_root() {
+        let m = machine(json!({}), json!({}));
+        for cwd in ["tmp", "./tmp", "tmp//a/./b"] {
+            assert!(exec_plan(&m, json!({}), Some(cwd)).is_ok(), "{cwd}");
+        }
+        // A narrowed `fs`, or a `deny`, that leaves `/tmp` out.
+        for exec in [
+            json!({ "fs": { "read": ["/usr"], "write": ["/work"] } }),
+            json!({ "fs": { "deny": ["/tmp"] } }),
+        ] {
+            let e = refused(exec_plan(&m, exec, Some("tmp")), 400);
+            assert!(e.contains(r#"cwd "tmp" is "#), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_dot_dot_relative_cwd_is_refused_with_400() {
+        let m = machine(json!({}), json!({}));
+        let e = refused(exec_plan(&m, json!({}), Some("")), 400);
+        assert!(e.starts_with("cwd must be an absolute path"), "{e}");
+        for cwd in ["..", "tmp/..", "../etc"] {
+            let e = refused(exec_plan(&m, json!({}), Some(cwd)), 400);
+            assert!(e.starts_with("cwd holds a `..` component"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_cwd_the_exec_denies_is_refused_with_400() {
+        let m = machine(json!({}), json!({}));
+        let exec = json!({ "fs": { "deny": ["/work"] } });
+        for cwd in ["/work", "/work/a", "//work/./a"] {
+            let e = refused(exec_plan(&m, exec.clone(), Some(cwd)), 400);
+            assert!(e.contains(&format!("cwd {cwd:?}")), "{e}");
+            assert!(e.contains("fs.deny"), "{e}");
+        }
+        // By whole segments: `/workshop` is not under `/work`.
+        for cwd in ["/", "/workshop", "/tmp"] {
+            assert!(exec_plan(&m, exec.clone(), Some(cwd)).is_ok(), "{cwd}");
+        }
+        // The machine's `deny` holds for an exec with no layer.
+        let m = machine(json!({}), json!({ "fs": { "deny": ["/work"] } }));
+        refused(exec_plan(&m, json!({}), Some("/work")), 400);
     }
 
     #[test]
