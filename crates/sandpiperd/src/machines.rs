@@ -10,7 +10,8 @@
 //!
 //! A machine with `net.egress: "allowlist"` also has a network namespace
 //! that the host agent makes before the VMM starts (§7.3, [`Link`]). The
-//! egress proxy serves it, and [`record`] writes what the proxy decides.
+//! egress proxy serves it, and [`record`] writes what the proxy decides. The
+//! host agent keeps the proxy's deny list ([`crate::deny`]).
 //!
 //! What a machine sends is still untrusted here: a VMM taken over could
 //! send anything the frame format allows. So the host keeps its own limits
@@ -19,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read};
-use std::net::{Shutdown, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -39,10 +40,12 @@ use sandpiper_proto::{
     Confine, DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, PROTOCOL_VERSION, read_frame,
     write_frame,
 };
+use sandpiper_proxy::addr::Cidr;
 #[cfg(target_os = "linux")]
-use sandpiper_proxy::control::Rule;
+use sandpiper_proxy::control::{Rule, ToHost};
 use serde_json::json;
 
+use crate::deny::{self, HostDeny, Status};
 use crate::events::{Log, now_ms};
 #[cfg(target_os = "linux")]
 use crate::netns::{Counters, Net};
@@ -88,6 +91,11 @@ const COUNTERS_EVERY: Duration = Duration::from_secs(1);
 /// How long a destroy waits for the network records still queued.
 #[cfg(target_os = "linux")]
 const RECORD_SETTLE: Duration = Duration::from_secs(5);
+/// How often the host's own addresses are read again, for the deny list.
+#[cfg(target_os = "linux")]
+const ADDRESSES_EVERY: Duration = Duration::from_secs(60);
+/// Why an allowlist create waits for the first answer (D18).
+const NO_PUBLIC_ADDRESS: &str = "the host's public address is not known yet; see --public-address";
 /// Most bytes of command, environment and working directory in one exec.
 pub const MAX_REQUEST: usize = 256 << 10;
 
@@ -105,6 +113,8 @@ pub struct Config {
     /// The `sandpiper-proxy` binary.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub proxy: PathBuf,
+    /// The deny list flags of the egress proxy (§7.3).
+    pub egress: deny::Settings,
 }
 
 /// An error with the HTTP status it maps to.
@@ -269,6 +279,8 @@ pub struct Manager {
     /// Why this host must not start machines, once something is wrong
     /// with it (its firewall table changed).
     degraded: Mutex<Option<String>>,
+    /// The addresses the egress proxy refuses (§7.3).
+    deny: HostDeny,
     #[cfg(target_os = "linux")]
     cgroups: Option<crate::cgroup::Root>,
     /// Set only on a host that may give a machine egress: a sandboxing one
@@ -448,6 +460,7 @@ impl Manager {
             )?;
         }
         let m = Arc::new(Self {
+            deny: HostDeny::new(&cfg.egress),
             cfg,
             log,
             machines: Mutex::new(HashMap::new()),
@@ -510,6 +523,18 @@ impl Manager {
             return Ok(());
         };
         let manager = Arc::downgrade(self);
+        // Read here first: the proxy starts with the host's own addresses.
+        self.deny
+            .set_interfaces(deny::interface_addresses()?, |_| {});
+        let given = self.deny.list();
+        let lookup = self.cfg.egress.lookup();
+        if let Some(lookup) = &lookup {
+            eprintln!(
+                "sandpiperd: asking {}@{} for this host's public address; no allowlist machine starts before the answer",
+                lookup.name,
+                lookup.server.ip()
+            );
+        }
         let proxy = match self.cfg.resolver {
             // The start has warned already (#57).
             None => Proxy::without_resolver(),
@@ -517,11 +542,16 @@ impl Manager {
                 crate::proxy::Config {
                     binary: self.cfg.proxy.clone(),
                     resolver,
-                    deny: Vec::new(),
+                    deny: given.clone(),
+                    public_address: lookup,
                     cgroup: cgroups.create_proxy()?,
                 },
                 move |message: crate::proxy::Message| {
                     let Some(m) = manager.upgrade() else { return };
+                    if let ToHost::PublicAddress { address } = message.body {
+                        m.public_address(address);
+                        return;
+                    }
                     let from = message.from;
                     if let Some((machine, id)) = m.records.take(from, message.body) {
                         m.answer_proxy(from, &machine, id, false);
@@ -530,7 +560,50 @@ impl Manager {
             )?,
         };
         let _ = self.proxy.set(proxy);
+        // An answer may have come before the proxy was set here.
+        self.deny.catch_up(&given, |list| self.send_deny(list));
+        let watch = Arc::downgrade(self);
+        thread::Builder::new()
+            .name("host-addresses".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(ADDRESSES_EVERY);
+                    let Some(m) = watch.upgrade() else { return };
+                    match deny::interface_addresses() {
+                        Ok(a) => m.deny.set_interfaces(a, |list| m.send_deny(list)),
+                        Err(e) => eprintln!(
+                            "sandpiperd: cannot read this host's addresses; the egress deny list keeps the old ones: {e}"
+                        ),
+                    }
+                }
+            })?;
         Ok(())
+    }
+
+    /// Give the proxy a new deny list.
+    fn send_deny(&self, list: Vec<Cidr>) {
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = self.proxy.get() {
+            proxy.set_deny(list);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = list;
+    }
+
+    /// The proxy looked up the host's public address.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    fn public_address(&self, address: Option<Ipv4Addr>) {
+        let before = self.deny.public_address();
+        self.deny.looked_up(address, |list| self.send_deny(list));
+        // Not the address itself: a log gets copied around.
+        if before == Status::Unknown && self.deny.public_address() == Status::Known {
+            eprintln!("sandpiperd: this host's public address is on the egress deny list");
+        }
+    }
+
+    /// The API listens on `ip`, which no machine may reach.
+    pub fn deny_listen(&self, ip: IpAddr) {
+        self.deny.set_listen(ip, |list| self.send_deny(list));
     }
 
     /// Stop the egress proxy. For shutdown, once the machines are gone.
@@ -560,7 +633,7 @@ impl Manager {
             return HostEgress::NoSandbox;
         }
         match self.proxy_ready() {
-            Ok(()) => HostEgress::Up,
+            Ok(()) => proxy_is_up(self.deny.public_address()),
             Err(why) => HostEgress::Down(why),
         }
     }
@@ -800,6 +873,10 @@ impl Manager {
             None => json!({"ok": true}),
             Some(problem) => json!({"ok": false, "reason": problem}),
         };
+        if self.cfg.pool.net.egress == Egress::Allowlist {
+            // No token guards this route: whether, never which.
+            h["egress"] = json!({ "publicAddress": self.deny.public_address().as_str() });
+        }
         if cfg!(feature = "wall-tests") {
             h["build"] = json!("wall-tests");
         }
@@ -1701,6 +1778,15 @@ enum HostEgress {
     /// The egress proxy takes no machine now, and why.
     Down(String),
     Up,
+}
+
+/// What a host whose proxy runs can do: nothing before it knows its public
+/// address, which the deny list must hold.
+fn proxy_is_up(address: Status) -> HostEgress {
+    match address {
+        Status::Unknown => HostEgress::Down(NO_PUBLIC_ADDRESS.into()),
+        Status::Known | Status::None => HostEgress::Up,
+    }
 }
 
 /// Refuses an `allowlist` machine that this host cannot give a network
@@ -3036,6 +3122,39 @@ mod tests {
     }
 
     #[test]
+    fn an_allowlist_is_denied_until_the_public_address_is_known() {
+        let open = on_open_pool(json!({})).unwrap().policy;
+        let e = refused(check_egress(&open, &proxy_is_up(Status::Unknown)), 503);
+        assert_eq!(
+            e,
+            "the host's public address is not known yet; see --public-address"
+        );
+        for known in [Status::Known, Status::None] {
+            assert!(
+                check_egress(&open, &proxy_is_up(known)).is_ok(),
+                "{known:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_tells_whether_the_public_address_is_known_for_a_deny_list() {
+        let open = Host::new(open_pool());
+        assert_eq!(
+            open.mgr.health(),
+            json!({ "ok": true, "egress": { "publicAddress": "unknown" } })
+        );
+        // Whether, never which.
+        open.mgr.public_address(Some("8.8.8.8".parse().unwrap()));
+        assert_eq!(
+            open.mgr.health()["egress"],
+            json!({ "publicAddress": "known" })
+        );
+        let shut = Host::new(pool());
+        assert_eq!(shut.mgr.health(), json!({ "ok": true }));
+    }
+
+    #[test]
     fn a_secret_is_refused_with_501() {
         let mut pool = pool();
         pool.secrets = vec!["g1".into()];
@@ -3327,6 +3446,7 @@ mod tests {
                 pool,
                 resolver: None,
                 proxy: "/nonexistent".into(),
+                egress: deny::Settings::default(),
             };
             let mgr = Manager::start(cfg, Arc::clone(&log)).unwrap();
             Host { dir, log, mgr }

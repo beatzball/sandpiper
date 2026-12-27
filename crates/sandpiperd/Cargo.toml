@@ -16,6 +16,8 @@ wall-tests = []
 [dependencies]
 sandpiper-policy.workspace = true
 sandpiper-proto.workspace = true
+# The egress proxy's library: its control channel and address table.
+sandpiper-proxy = { path = "../sandpiper-proxy" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,7 +26,3 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-stream = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 base64 = "0.22"
-
-# The egress proxy's library: its control channel and address table.
-[target.'cfg(target_os = "linux")'.dependencies]
-sandpiper-proxy = { path = "../sandpiper-proxy" }

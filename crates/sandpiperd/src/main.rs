@@ -4,7 +4,9 @@
 //! ```text
 //! sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N]
 //!            [--cpus N] [--mem MIB] [--pool-policy PATH]
-//!            [--resolver IP[:PORT]] [--proxy PATH] [--allow-weak-host]
+//!            [--resolver IP[:PORT]] [--proxy PATH] [--egress-deny CIDR]...
+//!            [--public-address auto|none|IP]
+//!            [--public-address-from NAME@IP] [--allow-weak-host]
 //! ```
 //!
 //! Templates are disk images at `<state>/templates/<name>.img`, each with
@@ -14,9 +16,17 @@
 //! is the DNS server the egress proxy asks (§7.3), port 53 if left out;
 //! without it, the first IPv4 `nameserver` in `/etc/resolv.conf`. `--proxy`
 //! is the egress proxy binary, `sandpiper-proxy` beside this one if left
-//! out; it runs only if the pool policy allows egress. The API
-//! token is read from `<state>/token`, made on first start. On Linux the
-//! host agent runs as root and sandboxes every VMM; setting
+//! out; it runs only if the pool policy allows egress.
+//!
+//! The proxy never connects to an address on its deny list: each
+//! `--egress-deny` block (at most 200), the host's own global addresses, and
+//! its public address. With `--public-address auto`, the default, the proxy
+//! asks the DNS server of `--public-address-from` (port 53) for that
+//! address, and no allowlist machine starts before the answer. An IP in its
+//! place gives the address, and `none` says that the host has none.
+//!
+//! The API token is read from `<state>/token`, made on first start. On
+//! Linux the host agent runs as root and sandboxes every VMM; setting
 //! `SANDPIPER_UNSANDBOXED=1` skips the sandbox, for development only.
 //!
 //! A sandboxing host agent refuses to start on a host with SMT
@@ -26,6 +36,7 @@
 mod api;
 #[cfg(target_os = "linux")]
 mod cgroup;
+mod deny;
 mod events;
 #[cfg(target_os = "linux")]
 mod firewall;
@@ -68,6 +79,7 @@ struct Opts {
     pool_policy: Option<PathBuf>,
     resolver: Option<SocketAddrV4>,
     proxy: Option<PathBuf>,
+    egress: deny::Settings,
     allow_weak_host: bool,
 }
 
@@ -82,6 +94,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         pool_policy: None,
         resolver: None,
         proxy: None,
+        egress: deny::Settings::default(),
         allow_weak_host: false,
     };
     let mut it = args.iter();
@@ -109,6 +122,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--pool-policy" => o.pool_policy = Some(val("--pool-policy")?.into()),
             "--resolver" => o.resolver = Some(parse_resolver(&val("--resolver")?)?),
             "--proxy" => o.proxy = Some(val("--proxy")?.into()),
+            "--egress-deny" => o.egress.add_deny(&val("--egress-deny")?)?,
+            "--public-address" => {
+                o.egress.public = deny::parse_public_address(&val("--public-address")?)?
+            }
+            "--public-address-from" => {
+                o.egress.from = deny::parse_lookup(&val("--public-address-from")?)?
+            }
             "--allow-weak-host" => o.allow_weak_host = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -142,7 +162,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("sandpiperd: {e}");
             eprintln!(
-                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--resolver IP[:PORT]] [--proxy PATH] [--allow-weak-host]"
+                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--resolver IP[:PORT]] [--proxy PATH] [--egress-deny CIDR]... [--public-address auto|none|IP] [--public-address-from NAME@IP] [--allow-weak-host]"
             );
             return ExitCode::from(2);
         }
@@ -194,6 +214,11 @@ fn run(o: Opts) -> io::Result<()> {
             None => Ok(std::env::current_exe()?.with_file_name(name)),
         }
     };
+    if o.egress.public == deny::PublicAddress::None {
+        eprintln!(
+            "sandpiperd: --public-address none: this host has no public address of its own, so the egress deny list gets none"
+        );
+    }
     let vmm = beside(o.vmm, "sandpiper-vmm")?;
     let proxy = beside(o.proxy, "sandpiper-proxy")?;
     #[cfg(feature = "wall-tests")]
@@ -218,6 +243,7 @@ fn run(o: Opts) -> io::Result<()> {
             pool,
             resolver,
             proxy,
+            egress: o.egress,
         },
         Arc::clone(&log),
     )?;
@@ -240,6 +266,8 @@ fn run(o: Opts) -> io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&o.listen).await?;
+        // Before the first request: no machine exists yet.
+        mgr.deny_listen(listener.local_addr()?.ip());
         eprintln!(
             "sandpiperd: listening on {}; token in {}",
             listener.local_addr()?,
@@ -402,6 +430,40 @@ mod tests {
             assert!(resolver_flag(bad).is_err(), "{bad:?} was accepted");
         }
         assert!(parse(&["--resolver".into()]).is_err());
+    }
+
+    fn flags(args: &[&str]) -> Result<Opts, String> {
+        parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn deny_flags_default_to_a_looked_up_public_address() {
+        assert_eq!(flags(&[]).unwrap().egress, deny::Settings::default());
+    }
+
+    #[test]
+    fn deny_flags_are_read() {
+        let egress = flags(&[
+            "--egress-deny",
+            "9.9.9.0/24",
+            "--egress-deny",
+            "1.1.1.1",
+            "--public-address",
+            "none",
+            "--public-address-from",
+            "a.example.com@8.8.8.8",
+        ])
+        .unwrap()
+        .egress;
+        let deny: Vec<String> = egress.operator.iter().map(ToString::to_string).collect();
+        assert_eq!(deny, ["9.9.9.0/24", "1.1.1.1/32"]);
+        assert_eq!(egress.public, deny::PublicAddress::None);
+        assert_eq!(egress.from.name, "a.example.com");
+        assert_eq!(egress.from.server, "8.8.8.8:53".parse().unwrap());
+        for name in ["--egress-deny", "--public-address", "--public-address-from"] {
+            assert!(flags(&[name]).is_err(), "{name} without a value");
+            assert!(flags(&[name, "nonsense"]).is_err(), "{name} nonsense");
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sandpiper_proxy::addr::Cidr;
-use sandpiper_proxy::control::{Channel, MAX_MESSAGE, Rule, ToHost, ToProxy};
+use sandpiper_proxy::control::{Channel, Lookup, MAX_MESSAGE, Rule, ToHost, ToProxy};
 
 use crate::cgroup::Group;
 use crate::machines::pass_fd;
@@ -68,6 +68,9 @@ pub struct Config {
     pub resolver: SocketAddrV4,
     /// The deny list until [`Proxy::set_deny`] replaces it.
     pub deny: Vec<Cidr>,
+    /// How the proxy learns the host's public address (D18); `None` if the
+    /// host agent needs no lookup.
+    pub public_address: Option<Lookup>,
     /// The proxy's own cgroup.
     pub cgroup: Group,
 }
@@ -202,11 +205,12 @@ impl Proxy {
             binary,
             resolver,
             deny,
+            public_address,
             cgroup,
         } = cfg;
         let group = cgroup.clone();
         let launcher = move || launch(&binary, Some(&group));
-        match Self::supervised(resolver, deny, TIMING, on, launcher) {
+        match Self::supervised(resolver, deny, public_address, TIMING, on, launcher) {
             Ok(mut proxy) => {
                 proxy.cgroup = Some(cgroup);
                 Ok(proxy)
@@ -251,6 +255,7 @@ impl Proxy {
     fn supervised(
         resolver: SocketAddrV4,
         deny: Vec<Cidr>,
+        public_address: Option<Lookup>,
         timing: Timing,
         on: impl Fn(Message) + Send + 'static,
         launch: impl FnMut() -> io::Result<Launched> + Send + 'static,
@@ -260,7 +265,7 @@ impl Proxy {
         let (first, started) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("proxy".into())
-            .spawn(move || shared.supervise(resolver, timing, launch, on, first))?;
+            .spawn(move || shared.supervise(resolver, public_address, timing, launch, on, first))?;
         match started.recv() {
             Ok(Ok(())) => {
                 *proxy.supervisor.lock().expect("supervisor lock") = Some(thread);
@@ -395,7 +400,6 @@ impl Proxy {
     }
 
     /// Replace the deny list, now and for every later process.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 14"))]
     pub fn set_deny(&self, deny: Vec<Cidr>) {
         let mut state = self.shared.lock();
         state.deny.clone_from(&deny);
@@ -459,6 +463,7 @@ impl Shared {
     fn supervise(
         &self,
         resolver: SocketAddrV4,
+        public_address: Option<Lookup>,
         timing: Timing,
         mut launch: impl FnMut() -> io::Result<Launched>,
         on: impl Fn(Message),
@@ -469,7 +474,7 @@ impl Shared {
         loop {
             let born = Instant::now();
             let mut lived = Duration::ZERO;
-            match self.start_process(resolver, &timing, &mut launch) {
+            match self.start_process(resolver, &public_address, &timing, &mut launch) {
                 Ok(running) => {
                     match first.take() {
                         Some(first) => drop(first.send(Ok(()))),
@@ -497,12 +502,15 @@ impl Shared {
     fn start_process(
         &self,
         resolver: SocketAddrV4,
+        public_address: &Option<Lookup>,
         timing: &Timing,
         launch: &mut impl FnMut() -> io::Result<Launched>,
     ) -> io::Result<Running> {
         let Launched { channel, process } = launch()?;
         let channel = Arc::new(channel);
-        match await_ready(&channel, timing).and_then(|()| self.configure(resolver, &channel)) {
+        let configured = await_ready(&channel, timing)
+            .and_then(|()| self.configure(resolver, public_address.clone(), &channel));
+        match configured {
             Ok(epoch) => Ok(Running {
                 channel,
                 process,
@@ -518,7 +526,12 @@ impl Shared {
     /// Send the newest deny list, then every machine again, and make this
     /// the live process. One lock with [`Proxy::set_deny`], so no change to
     /// the list falls between.
-    fn configure(&self, resolver: SocketAddrV4, channel: &Arc<Channel>) -> io::Result<u64> {
+    fn configure(
+        &self,
+        resolver: SocketAddrV4,
+        public_address: Option<Lookup>,
+        channel: &Arc<Channel>,
+    ) -> io::Result<u64> {
         let (out, messages) = mpsc::channel();
         let mut state = self.lock();
         if state.stopping {
@@ -527,7 +540,7 @@ impl Shared {
         let configure = ToProxy::Configure {
             resolver,
             deny: state.deny.clone(),
-            public_address: None,
+            public_address,
         };
         let mut queue = vec![(configure, Vec::new())];
         for (machine, served) in &state.machines {
@@ -930,6 +943,7 @@ mod tests {
         let proxy = Proxy::supervised(
             "192.0.2.53:53".parse().unwrap(),
             vec![cidr("9.9.9.9")],
+            Some(lookup()),
             timing,
             move |m| tx.send(m).unwrap(),
             launcher,
@@ -950,7 +964,14 @@ mod tests {
         ToProxy::Configure {
             resolver: "192.0.2.53:53".parse().unwrap(),
             deny: deny.iter().map(|d| cidr(d)).collect(),
-            public_address: None,
+            public_address: Some(lookup()),
+        }
+    }
+
+    fn lookup() -> Lookup {
+        Lookup {
+            server: "192.0.2.54:53".parse().unwrap(),
+            name: "a.example".into(),
         }
     }
 
@@ -1380,7 +1401,7 @@ mod tests {
             ..timing()
         };
         let resolver = "192.0.2.53:53".parse().unwrap();
-        match Proxy::supervised(resolver, vec![], timing, |_| {}, launcher) {
+        match Proxy::supervised(resolver, vec![], None, timing, |_| {}, launcher) {
             Ok(_) => panic!("the start did not fail"),
             Err(e) => e.to_string(),
         }
