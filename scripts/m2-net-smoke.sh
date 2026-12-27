@@ -94,6 +94,9 @@ body = {"cmd": ["node", "/work/probe.js", *sys.argv[2:]]}
 if sys.argv[1]: body["policy"] = json.loads(sys.argv[1])
 print(json.dumps(body))' "$@")" | output
 }
+# never_opened RESULT — 1 if a tcp job ran and its connection did not open: it
+# has a result, and not one of the two of an open connection.
+never_opened() { case $1 in '' | connected | answered) echo 0 ;; *) echo 1 ;; esac; }
 # The result of one JOB in the output of `probe`.
 of() { grep -F -- "$1 = " | head -n1 | sed 's/.* = //'; }
 allow_rules='[{"host":"example.com"},{"host":"*.test.example"}]'
@@ -378,7 +381,7 @@ check "IPv6: an IPv4-mapped address is the IPv4 one, and refused" "1" \
   "$(ev type=net.denied address=10.0.0.1 port=8443 reason=literal-address)"
 for a in 64:ff9b::a00:1 2002:a00:1:: 2001::1; do
   result=$(echo "$out" | of "tcp,$a,443")
-  check "IPv6: $a does not connect" "1" "$([ -n "$result" ] && [ "$result" != connected ] && echo 1 || echo 0)"
+  check "IPv6: $a does not connect" "1" "$(never_opened "$result")"
 done
 
 # Each canary takes one connection, so a file that holds only this word shows
