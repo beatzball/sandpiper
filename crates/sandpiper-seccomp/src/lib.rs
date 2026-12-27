@@ -1,10 +1,13 @@
-//! Seccomp filters built from a few rule shapes, shared by the VMM sandbox
-//! and the guest agent. Linux only; empty elsewhere.
+//! Seccomp filters built from a few rule shapes, shared by the VMM sandbox,
+//! the guest agent and the egress proxy. Linux only; empty elsewhere.
 //!
 //! Every filter starts the same way: a syscall from a foreign ABI (32-bit
 //! compat, x32) kills the process, so `socketcall` and other side doors
-//! cannot route around the rules. Anything no rule names is allowed: these
-//! are targeted walls, not complete syscall policies.
+//! cannot route around the rules. There are two kinds:
+//!
+//! - [`Filter`], a deny list. Anything no rule names is allowed: a targeted
+//!   wall, not a complete syscall policy.
+//! - [`AllowList`]. Anything no rule names is refused.
 #![cfg(target_os = "linux")]
 
 use std::io;
@@ -21,12 +24,18 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0: u32 = 16;
 
+/// Where the low half of argument `index` is.
+const fn arg_offset(index: u32) -> u32 {
+    OFF_ARG0 + 8 * index
+}
+
 // Classic BPF opcodes, spelled out so this does not depend on which ones a
 // given libc release exports.
 const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
 const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
 const JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
 const JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+const AND_K: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
 const RET_K: u16 = 0x06; // BPF_RET | BPF_K
 
 pub const RET_ALLOW: u32 = 0x7fff_0000;
@@ -52,6 +61,22 @@ fn ins(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
     sock_filter { code, jt, jf, k }
 }
 
+/// The start of every filter: kill a foreign ABI, then load the syscall
+/// number.
+fn prologue() -> Vec<sock_filter> {
+    let mut f = vec![
+        ins(LD_W_ABS, OFF_ARCH, 0, 0),
+        ins(JEQ_K, AUDIT_ARCH, 1, 0),
+        ins(RET_K, RET_KILL_PROCESS, 0, 0),
+        ins(LD_W_ABS, OFF_NR, 0, 0),
+    ];
+    if cfg!(target_arch = "x86_64") {
+        f.push(ins(JGE_K, 0x4000_0000, 0, 1)); // __X32_SYSCALL_BIT
+        f.push(ins(RET_K, RET_KILL_PROCESS, 0, 0));
+    }
+    f
+}
+
 /// A filter under construction. The accumulator holds the syscall number
 /// between rules.
 pub struct Filter(Vec<sock_filter>);
@@ -64,17 +89,7 @@ impl Default for Filter {
 
 impl Filter {
     pub fn new() -> Self {
-        let mut f = vec![
-            ins(LD_W_ABS, OFF_ARCH, 0, 0),
-            ins(JEQ_K, AUDIT_ARCH, 1, 0),
-            ins(RET_K, RET_KILL_PROCESS, 0, 0),
-            ins(LD_W_ABS, OFF_NR, 0, 0),
-        ];
-        if cfg!(target_arch = "x86_64") {
-            f.push(ins(JGE_K, 0x4000_0000, 0, 1)); // __X32_SYSCALL_BIT
-            f.push(ins(RET_K, RET_KILL_PROCESS, 0, 0));
-        }
-        Self(f)
+        Self(prologue())
     }
 
     /// `nr` always returns `ret`.
@@ -121,6 +136,73 @@ impl Filter {
     }
 }
 
+/// A condition on one syscall argument: its low 32 bits, under `mask`, equal
+/// one of `values`. The high 32 bits are not read. So use it only where the
+/// kernel ignores them (an `int` or `unsigned int`), or where they hold no
+/// flag that matters.
+#[derive(Debug, Clone, Copy)]
+pub struct Arg<'a> {
+    /// 0 to 5.
+    pub index: u32,
+    pub mask: u32,
+    pub values: &'a [u32],
+}
+
+/// An allow list under construction. The accumulator holds the syscall
+/// number between rules.
+pub struct AllowList {
+    program: Vec<sock_filter>,
+    otherwise: u32,
+}
+
+impl AllowList {
+    /// A syscall that no rule allows returns `otherwise`.
+    pub fn new(otherwise: u32) -> Self {
+        Self {
+            program: prologue(),
+            otherwise,
+        }
+    }
+
+    /// `nr` is allowed, with any arguments.
+    pub fn allow(self, nr: libc::c_long) -> Self {
+        self.allow_if(nr, &[])
+    }
+
+    /// `nr` is allowed when every condition holds. The first rule for a
+    /// syscall decides; a later one for the same syscall has no effect.
+    pub fn allow_if(mut self, nr: libc::c_long, conditions: &[Arg]) -> Self {
+        let mut block = Vec::new();
+        for arg in conditions {
+            assert!(arg.index < 6, "a syscall has six arguments");
+            block.push(ins(LD_W_ABS, arg_offset(arg.index), 0, 0));
+            block.push(ins(AND_K, arg.mask, 0, 0));
+            // A match skips the values after it, and the refusal.
+            for (i, value) in arg.values.iter().enumerate() {
+                block.push(ins(JEQ_K, *value, jump(arg.values.len() - i), 0));
+            }
+            block.push(ins(RET_K, self.otherwise, 0, 0));
+        }
+        block.push(ins(RET_K, RET_ALLOW, 0, 0));
+        // The block always returns, so the accumulator still holds the
+        // number wherever the next rule runs.
+        self.program
+            .push(ins(JEQ_K, nr as u32, 0, jump(block.len())));
+        self.program.extend(block);
+        self
+    }
+
+    pub fn build(mut self) -> Vec<sock_filter> {
+        self.program.push(ins(RET_K, self.otherwise, 0, 0));
+        self.program
+    }
+}
+
+/// A forward jump over `n` instructions. BPF holds it in one byte.
+fn jump(n: usize) -> u8 {
+    u8::try_from(n).expect("a rule is under 256 instructions")
+}
+
 /// Install a filter on the calling thread, or with `all_threads` on every
 /// thread of the process, after setting `NO_NEW_PRIVS`. Fails, and installs
 /// nothing, if any thread cannot take the filter.
@@ -159,8 +241,19 @@ pub fn install(filter: &[sock_filter], all_threads: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Run a filter over one syscall the way the kernel would, for tests.
+/// Run a filter over one syscall the way the kernel would, for tests. Every
+/// argument but the first is 0.
 pub fn simulate(filter: &[sock_filter], arch: Option<u32>, nr: libc::c_long, arg0: u64) -> u32 {
+    simulate_args(filter, arch, nr, [arg0, 0, 0, 0, 0, 0])
+}
+
+/// [`simulate`], with all six arguments.
+pub fn simulate_args(
+    filter: &[sock_filter],
+    arch: Option<u32>,
+    nr: libc::c_long,
+    args: [u64; 6],
+) -> u32 {
     let arch = arch.unwrap_or(AUDIT_ARCH);
     let (mut acc, mut pc) = (0u32, 0usize);
     loop {
@@ -171,10 +264,13 @@ pub fn simulate(filter: &[sock_filter], arch: Option<u32>, nr: libc::c_long, arg
                 acc = match i.k {
                     OFF_NR => nr as u32,
                     OFF_ARCH => arch,
-                    OFF_ARG0 => arg0 as u32,
-                    k => panic!("unexpected offset {k}"),
+                    k => match (0..6).find(|&index| arg_offset(index) == k) {
+                        Some(index) => args[index as usize] as u32,
+                        None => panic!("unexpected offset {k}"),
+                    },
                 }
             }
+            AND_K => acc &= i.k,
             RET_K => return i.k,
             JEQ_K | JGE_K | JSET_K => {
                 let hit = match i.code {
@@ -241,23 +337,88 @@ mod tests {
         assert_eq!(s(libc::SYS_read, 0), RET_ALLOW);
     }
 
+    fn allow_sample() -> Vec<sock_filter> {
+        AllowList::new(errno(libc::EPERM))
+            .allow(libc::SYS_read)
+            .allow_if(
+                libc::SYS_socket,
+                &[
+                    Arg {
+                        index: 0,
+                        mask: u32::MAX,
+                        values: &[7],
+                    },
+                    Arg {
+                        index: 1,
+                        mask: 0xf,
+                        values: &[1, 2, 5],
+                    },
+                ],
+            )
+            .allow_if(
+                libc::SYS_mmap,
+                &[Arg {
+                    index: 5,
+                    mask: 4,
+                    values: &[0],
+                }],
+            )
+            .allow(libc::SYS_close)
+            .build()
+    }
+
+    #[test]
+    fn an_allow_list_refuses_what_no_rule_names() {
+        let f = allow_sample();
+        assert_eq!(simulate(&f, None, libc::SYS_read, 9), RET_ALLOW);
+        // The last rule still sees the syscall number, after two blocks that
+        // load arguments.
+        assert_eq!(simulate(&f, None, libc::SYS_close, 9), RET_ALLOW);
+        for nr in [libc::SYS_write, libc::SYS_execve, libc::SYS_clone] {
+            assert_eq!(simulate(&f, None, nr, 0), errno(libc::EPERM), "{nr}");
+        }
+    }
+
+    #[test]
+    fn an_allow_rule_needs_every_condition() {
+        let f = allow_sample();
+        let socket = |a, b| simulate_args(&f, None, libc::SYS_socket, [a, b, 0, 0, 0, 0]);
+        for kind in [1, 2, 5, 0x802, 0x80001] {
+            assert_eq!(socket(7, kind), RET_ALLOW, "{kind:#x}");
+        }
+        for (domain, kind) in [(7, 0), (7, 3), (7, 0x803), (8, 1), (0, 1), (1, 7)] {
+            assert_eq!(
+                socket(domain, kind),
+                errno(libc::EPERM),
+                "{domain} {kind:#x}"
+            );
+        }
+        let mmap = |last| simulate_args(&f, None, libc::SYS_mmap, [4, 4, 4, 4, 4, last]);
+        assert_eq!(mmap(0), RET_ALLOW);
+        assert_eq!(mmap(3), RET_ALLOW);
+        assert_eq!(mmap(4), errno(libc::EPERM));
+        assert_eq!(mmap(7), errno(libc::EPERM));
+    }
+
     #[test]
     fn a_foreign_abi_is_killed() {
-        let f = sample();
-        assert_eq!(simulate(&f, Some(0x4000_0003), 0, 0), RET_KILL_PROCESS); // i386
-        if cfg!(target_arch = "x86_64") {
-            assert_eq!(simulate(&f, None, 0x4000_0029, 0), RET_KILL_PROCESS); // x32
+        for f in [sample(), allow_sample()] {
+            assert_eq!(simulate(&f, Some(0x4000_0003), 0, 0), RET_KILL_PROCESS); // i386
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(simulate(&f, None, 0x4000_0029, 0), RET_KILL_PROCESS); // x32
+            }
         }
     }
 
     #[test]
     fn jumps_stay_in_bounds() {
-        let f = sample();
-        for (i, x) in f.iter().enumerate() {
-            if matches!(x.code, JEQ_K | JGE_K | JSET_K) {
-                assert!(i + 1 + usize::from(x.jt.max(x.jf)) < f.len());
+        for f in [sample(), allow_sample()] {
+            for (i, x) in f.iter().enumerate() {
+                if matches!(x.code, JEQ_K | JGE_K | JSET_K) {
+                    assert!(i + 1 + usize::from(x.jt.max(x.jf)) < f.len());
+                }
             }
+            assert_eq!(f.last().unwrap().code, RET_K);
         }
-        assert_eq!(f.last().unwrap().code, RET_K);
     }
 }
