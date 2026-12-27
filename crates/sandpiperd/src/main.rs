@@ -16,14 +16,16 @@
 //! is the DNS server the egress proxy asks (§7.3), port 53 if left out;
 //! without it, the first IPv4 `nameserver` in `/etc/resolv.conf`. `--proxy`
 //! is the egress proxy binary, `sandpiper-proxy` beside this one if left
-//! out; it runs only if the pool policy allows egress.
+//! out. It runs only if the pool policy allows egress, and then the host
+//! agent does not start without it.
 //!
 //! The proxy never connects to an address on its deny list: each
-//! `--egress-deny` block (at most 200), the host's own global addresses, and
-//! its public address. With `--public-address auto`, the default, the proxy
-//! asks the DNS server of `--public-address-from` (port 53) for that
-//! address, and no allowlist machine starts before the answer. An IP in its
-//! place gives the address, and `none` says that the host has none.
+//! `--egress-deny` block (at most 200), the host's own global addresses, a
+//! global `--listen` address, and its public address. With
+//! `--public-address auto`, the default, the proxy asks the DNS server of
+//! `--public-address-from` (port 53) for that address, and no allowlist
+//! machine starts before the answer. An IP in its place gives the address,
+//! and `none` says that the host has none.
 //!
 //! The API token is read from `<state>/token`, made on first start. On
 //! Linux the host agent runs as root and sandboxes every VMM; setting
