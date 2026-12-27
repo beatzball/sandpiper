@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read};
-use std::net::Shutdown;
+use std::net::{Shutdown, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -81,6 +81,8 @@ pub struct Config {
     pub max_machines: usize,
     /// The top layer of every machine's policy (§7.1).
     pub pool: Policy,
+    /// The upstream DNS resolver of the egress proxy (§7.3), if one is known.
+    pub resolver: Option<SocketAddrV4>,
 }
 
 /// An error with the HTTP status it maps to.
@@ -275,6 +277,11 @@ impl Manager {
     /// Set up the host: state directories, cgroups, and cleanup of anything
     /// a previous run left behind.
     pub fn start(cfg: Config, log: Arc<Log>) -> io::Result<Arc<Self>> {
+        if cfg.sandbox && cfg.pool.net.egress == Egress::Allowlist && cfg.resolver.is_none() {
+            eprintln!(
+                "sandpiperd: WARNING: the pool allows egress, but there is no IPv4 nameserver in /etc/resolv.conf; machines get no egress until you pass --resolver IP[:PORT]"
+            );
+        }
         for dir in ["machines", "templates"] {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -337,7 +344,7 @@ impl Manager {
         });
         #[cfg(target_os = "linux")]
         if m.cfg.sandbox {
-            let installed = crate::firewall::install()?;
+            let installed = crate::firewall::install(m.cfg.resolver)?;
             let watch = Arc::downgrade(&m);
             thread::Builder::new()
                 .name("firewall-watch".into())
