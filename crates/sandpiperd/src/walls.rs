@@ -24,10 +24,11 @@
 use std::fs;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::netns;
 
 /// The address the canary inside the VMM's namespace listens on. From a
 /// documentation range, so it means nothing anywhere else.
@@ -162,7 +163,7 @@ impl Canaries {
         if let Some(lan) = lan_address() {
             list.push(("host-lan", listen(lan)?));
         }
-        list.push(("vmm-netns", listen_in_netns(v.netns.try_clone()?)?));
+        list.push(("vmm-netns", listen_in_netns(v.netns.as_fd())?));
         Ok(Self {
             list,
             code: crate::ids::random_hex(16),
@@ -235,55 +236,10 @@ fn lan_address() -> Option<Ipv4Addr> {
     }
 }
 
-/// A listener inside the network namespace `ns`, on [`NETNS_CANARY`]. Made
-/// on a thread of its own, which enters the namespace and then exits; the
-/// socket stays in the namespace.
-fn listen_in_netns(ns: fs::File) -> io::Result<TcpListener> {
-    thread::spawn(move || -> io::Result<TcpListener> {
-        // SAFETY: setns on this thread only, with a namespace fd we own.
-        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        lo_up_with(NETNS_CANARY)?;
+/// A listener inside the network namespace `ns`, on [`NETNS_CANARY`].
+fn listen_in_netns(ns: BorrowedFd) -> io::Result<TcpListener> {
+    netns::inside(ns, || {
+        netns::lo_up_with(NETNS_CANARY)?;
         listen(NETNS_CANARY)
     })
-    .join()
-    .map_err(|_| io::Error::other("netns canary thread panicked"))?
-}
-
-/// Bring `lo` up in the current network namespace and give it `ip`.
-fn lo_up_with(ip: Ipv4Addr) -> io::Result<()> {
-    // SAFETY: ioctls on a socket we own, with a zeroed and filled ifreq.
-    unsafe {
-        let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-        if s < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let s = OwnedFd::from_raw_fd(s);
-        let mut req: libc::ifreq = std::mem::zeroed();
-        for (d, b) in req.ifr_name.iter_mut().zip(b"lo\0") {
-            *d = *b as libc::c_char;
-        }
-        let sin = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: libc::in_addr {
-                s_addr: u32::from(ip).to_be(),
-            },
-            sin_zero: [0; 8],
-        };
-        std::ptr::copy_nonoverlapping(
-            (&sin as *const libc::sockaddr_in).cast::<u8>(),
-            std::ptr::addr_of_mut!(req.ifr_ifru).cast::<u8>(),
-            std::mem::size_of::<libc::sockaddr_in>(),
-        );
-        if libc::ioctl(s.as_raw_fd(), libc::SIOCSIFADDR, &req) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        req.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-        if libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &req) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
 }

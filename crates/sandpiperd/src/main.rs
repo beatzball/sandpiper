@@ -26,6 +26,8 @@ mod events;
 mod firewall;
 mod ids;
 mod machines;
+#[cfg(target_os = "linux")]
+mod netns;
 mod policy;
 #[cfg(target_os = "linux")]
 mod walls;
