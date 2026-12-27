@@ -78,9 +78,7 @@ pub struct Config {
 pub struct Message {
     /// The proxy process that sent it. [`Proxy::recorded`] takes it, so that
     /// an answer never goes to a later process.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
     pub from: u64,
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
     pub body: ToHost,
 }
 
@@ -276,10 +274,18 @@ impl Proxy {
         }
     }
 
+    /// Whether a machine can be added now, and why not.
+    pub fn ready(&self) -> io::Result<()> {
+        let state = self.shared.lock();
+        match state.live {
+            Some(_) => Ok(()),
+            None => Err(io::Error::other(state.down)),
+        }
+    }
+
     /// Serve a machine: give the proxy copies of its two sockets, and wait
     /// until it has them. With `probe`, the machine is in the probe phase of
     /// its wall check until [`Self::activate`].
-    #[expect(dead_code, reason = "used by task 13")]
     pub fn add(&self, machine: &str, rules: Vec<Rule>, net: &Net, probe: bool) -> io::Result<()> {
         self.add_sockets(
             machine,
@@ -347,7 +353,6 @@ impl Proxy {
 
     /// End a machine's probe phase. An error means that the proxy no longer
     /// serves it: it restarted during the machine's wall check.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
     pub fn activate(&self, machine: &str) -> io::Result<()> {
         let mut state = self.shared.lock();
         let Some(served) = state.machines.get_mut(machine) else {
@@ -363,7 +368,6 @@ impl Proxy {
 
     /// Stop serving a machine, and wait until its connections are closed.
     /// On `Ok`, every decision the proxy sent for it has reached `on`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
     pub fn remove(&self, machine: &str) -> io::Result<()> {
         let mut state = self.shared.lock();
         match state.machines.get_mut(machine) {
@@ -400,7 +404,6 @@ impl Proxy {
 
     /// Answer an allowed decision. `from` is [`Message::from`]: the answer is
     /// dropped if that process is gone.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
     pub fn recorded(&self, from: u64, machine: &str, id: u64, ok: bool) {
         let state = self.shared.lock();
         if state.epoch == from {
@@ -1124,6 +1127,8 @@ mod tests {
         // And the list given while the proxy is down.
         drop(end);
         t.fakes.down();
+        let error = t.proxy.ready().unwrap_err();
+        assert!(error.to_string().contains("restarting"), "{error}");
         t.proxy.set_deny(vec![cidr("8.8.8.8")]);
         let (tcp, udp) = sockets();
         let error = t
@@ -1337,6 +1342,8 @@ mod tests {
         let error = proxy
             .add_sockets("m1", rules(), tcp, udp, false)
             .unwrap_err();
+        assert!(error.to_string().contains("--resolver"), "{error}");
+        let error = proxy.ready().unwrap_err();
         assert!(error.to_string().contains("--resolver"), "{error}");
         assert!(proxy.activate("m1").is_err());
         proxy.remove("m1").unwrap();

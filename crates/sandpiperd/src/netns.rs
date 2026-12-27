@@ -127,10 +127,10 @@ fn request(name: &str) -> libc::ifreq {
     req
 }
 
-pub use machine::Net;
+pub use machine::{Counters, Net, TAP};
 
-/// The namespace of one allowlist machine. No create makes one yet, so what
-/// only the create path and the watch use is marked as not used.
+/// The namespace of one allowlist machine. Nothing watches its rules yet, so
+/// what only the watch uses is marked as not used.
 mod machine {
     use super::*;
     use std::fs;
@@ -144,7 +144,7 @@ mod machine {
 
     /// The tap's name. The host's own table refuses `sp-*`, so a tap that
     /// leaks into the host's namespace reaches nothing.
-    const TAP: &str = "sp-0";
+    pub const TAP: &str = "sp-0";
     const HOST_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
     const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
     /// Where the proxy accepts redirected connections.
@@ -228,7 +228,6 @@ mod machine {
 
     impl Net {
         /// Make the namespace of a machine whose VMM runs as `uid`.
-        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
         pub fn create(uid: u32) -> io::Result<Self> {
             Self::build(|_| make_tap(uid))
         }
@@ -278,7 +277,6 @@ mod machine {
             Ok(self.listing()? == self.baseline)
         }
 
-        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
         pub fn counters(&self) -> io::Result<Counters> {
             let args = ["-j", "list", "counters", "table", "inet", "sandpiper"];
             parse_counters(&nft(self.ns.as_fd(), &args, "")?)

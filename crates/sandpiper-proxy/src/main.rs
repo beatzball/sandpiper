@@ -96,8 +96,8 @@ mod linux {
         }
         // SAFETY: `fd` is open, and the host agent gave it to this process.
         let channel = Channel::from_fd(unsafe { OwnedFd::from_raw_fd(fd) })?;
-        jail::enter(Some(fd))?;
+        let event_loop = jail::enter(Some(fd), serve::event_loop)?;
         channel.send(&ToHost::Ready {}, &[])?;
-        serve::run(channel)
+        serve::run(event_loop, channel)
     }
 }

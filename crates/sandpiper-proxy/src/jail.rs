@@ -22,9 +22,15 @@ const MOUNT_POINT: &CStr = c"/tmp";
 
 /// Enter the jail. Every descriptor but stdio and `keep` is closed. There is
 /// no way back; after an error the process must exit.
-pub fn enter(keep: Option<RawFd>) -> io::Result<()> {
+///
+/// `set_up` runs inside every other wall, just before the syscall filter goes
+/// on. It is for what the process needs once and the filter refuses, such as
+/// the sockets of its event loop. It must read nothing from outside.
+pub fn enter<T>(keep: Option<RawFd>, set_up: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     confine(keep)?;
-    install_filter()
+    let made = set_up()?;
+    install_filter()?;
+    Ok(made)
 }
 
 /// The whole jail but the filter.

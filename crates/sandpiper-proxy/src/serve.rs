@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::runtime::Runtime;
 use tokio::task::{JoinHandle, JoinSet, LocalSet, spawn_local};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
@@ -59,15 +60,21 @@ const PUBLIC_ADDRESS_RETRY: Duration = Duration::from_secs(30);
 /// number far lower while it reads. If it does not, the proxy ends.
 const MAX_WAITING: usize = 65536;
 
-/// Serves the host agent until the end of the stream.
-pub fn run(channel: Channel) -> io::Result<()> {
-    run_with(channel, Box::new(Redirected))
+/// The event loop. Make it before the syscall filter goes on: when another
+/// crate of the same build turns on tokio's `signal` feature, as the host
+/// agent does, tokio makes a socket pair here, and the filter refuses that.
+pub fn event_loop() -> io::Result<Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
-fn run_with(channel: Channel, origin: Box<dyn Origin>) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+/// Serves the host agent until the end of the stream.
+pub fn run(runtime: Runtime, channel: Channel) -> io::Result<()> {
+    run_with(runtime, channel, Box::new(Redirected))
+}
+
+fn run_with(runtime: Runtime, channel: Channel, origin: Box<dyn Origin>) -> io::Result<()> {
     LocalSet::new().block_on(&runtime, serve(channel, origin))
 }
 
@@ -1023,7 +1030,7 @@ mod tests {
         let (host, proxy) = Channel::pair().unwrap();
         let target = Fixed::default();
         let origin = target.clone();
-        let served = thread::spawn(move || run_with(proxy, Box::new(origin)));
+        let served = thread::spawn(move || run_with(event_loop()?, proxy, Box::new(origin)));
         host.send(configure, &[]).unwrap();
         (host, served, target)
     }
@@ -1247,7 +1254,7 @@ mod tests {
     #[test]
     fn a_direct_connection_is_a_literal_address_for_the_real_origin() {
         let (host, proxy) = Channel::pair().unwrap();
-        let _served = thread::spawn(move || run(proxy));
+        let _served = thread::spawn(move || run(event_loop()?, proxy));
         host.send(
             &ToProxy::Configure {
                 resolver: SocketAddrV4::new(LOCAL, 53),

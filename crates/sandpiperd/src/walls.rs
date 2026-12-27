@@ -4,9 +4,10 @@
 //! instead of quietly running open machines.
 //!
 //! - **Outside, judged by the host:** the VMM has its own network namespace,
-//!   with no device but `lo`; it is in the machine's cgroup; it runs as the
-//!   machine's uid. These hold whatever the guest does: even with TSI on,
-//!   the guest's sockets act inside that empty namespace.
+//!   with no device but `lo`, and for an `allowlist` machine the tap `sp-0`;
+//!   it is in the machine's cgroup; it runs as the machine's uid. These hold
+//!   whatever the guest does: even with TSI on, the guest's sockets act
+//!   inside that namespace, which has no route out.
 //! - **Canaries, judged by the host:** TCP listeners made for this one
 //!   check, on the host's loopback, on its LAN address, and inside the VMM's
 //!   own network namespace (which only TSI could reach). The guest probe
@@ -102,9 +103,10 @@ impl Vmm {
     }
 }
 
-/// The outside checks. Returns the names of the checks that passed, or why
-/// one failed.
-pub fn outside(v: &Vmm, machine: &str, uid: u32) -> Result<Vec<&'static str>, String> {
+/// The outside checks. With `tap`, the machine has a network, and its
+/// namespace holds `sp-0` besides `lo`. Returns the names of the checks that
+/// passed, or why one failed.
+pub fn outside(v: &Vmm, machine: &str, uid: u32, tap: bool) -> Result<Vec<&'static str>, String> {
     let proc = format!("/proc/{}", v.pid);
     let read = |rest: &str| {
         fs::read_to_string(format!("{proc}/{rest}")).map_err(|e| format!("read {rest}: {e}"))
@@ -115,18 +117,7 @@ pub fn outside(v: &Vmm, machine: &str, uid: u32) -> Result<Vec<&'static str>, St
     if ns_id(theirs) == ns_id(ours) {
         return Err("the VMM shares the host's network namespace".into());
     }
-    let devices: Vec<String> = read("net/dev")?
-        .lines()
-        .skip(2)
-        .filter_map(|l| l.split(':').next())
-        .map(|d| d.trim().to_owned())
-        .filter(|d| d != "lo")
-        .collect();
-    if !devices.is_empty() {
-        return Err(format!(
-            "the VMM's network namespace has devices {devices:?}"
-        ));
-    }
+    check_devices(&read("net/dev")?, tap)?;
     let cgroup = read("cgroup")?;
     let in_group = cgroup
         .lines()
@@ -148,6 +139,29 @@ pub fn outside(v: &Vmm, machine: &str, uid: u32) -> Result<Vec<&'static str>, St
     // Everything above was read from the pinned process.
     v.still_alive().map_err(|e| e.to_string())?;
     Ok(vec!["netns", "netns-devices", "cgroup", "uid"])
+}
+
+/// The devices in the text of `/proc/<pid>/net/dev`, besides `lo`, must be
+/// exactly `sp-0` with a `tap`, and none without.
+fn check_devices(net_dev: &str, tap: bool) -> Result<(), String> {
+    let devices: Vec<&str> = net_dev
+        .lines()
+        .skip(2)
+        .filter_map(|l| l.split(':').next())
+        .map(str::trim)
+        .filter(|d| *d != "lo")
+        .collect();
+    let fits = if tap {
+        devices == [netns::TAP]
+    } else {
+        devices.is_empty()
+    };
+    if !fits {
+        return Err(format!(
+            "the VMM's network namespace has devices {devices:?}"
+        ));
+    }
+    Ok(())
 }
 
 pub struct Canaries {
@@ -242,4 +256,34 @@ fn listen_in_netns(ns: BorrowedFd) -> io::Result<TcpListener> {
         netns::lo_up_with(NETNS_CANARY)?;
         listen(NETNS_CANARY)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net_dev(devices: &[&str]) -> String {
+        let mut text = "Inter-|   Receive\n face |bytes\n".to_owned();
+        for device in devices {
+            text += &format!("{device:>6}:       0       0\n");
+        }
+        text
+    }
+
+    #[test]
+    fn a_networked_machine_has_exactly_its_tap_and_another_none() {
+        for (devices, tap) in [(&["lo"][..], false), (&["lo", "sp-0"], true)] {
+            assert_eq!(check_devices(&net_dev(devices), tap), Ok(()));
+        }
+        for (devices, tap) in [
+            (&["lo", "sp-0"][..], false),
+            (&["lo", "eth0"], false),
+            (&["lo"], true),
+            (&["lo", "eth0"], true),
+            (&["lo", "sp-0", "eth0"], true),
+        ] {
+            let e = check_devices(&net_dev(devices), tap).unwrap_err();
+            assert!(e.contains("has devices"), "{e}");
+        }
+    }
 }

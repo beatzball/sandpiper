@@ -79,6 +79,16 @@ impl Default for Budget {
 }
 
 impl Budget {
+    /// Twice each budget, for the host agent's own count (D19): a broken
+    /// proxy must not fill the log.
+    pub fn doubled() -> Budget {
+        let twice = |b: Bucket| Bucket::new(b.burst * 2, b.per_second * 2);
+        Budget {
+            records: twice(RECORDS),
+            denials: twice(DENIALS),
+        }
+    }
+
     /// Pays for one decision: `denied` is `None` for an allowed one. The
     /// error names the budget that is empty.
     ///
@@ -245,6 +255,20 @@ mod tests {
         assert_eq!(budget.spend(failed, now), Err(Spent::Records));
         // No denial was spent.
         assert_eq!(drain(&mut budget.denials, now), 200);
+    }
+
+    #[test]
+    fn a_doubled_budget_holds_and_gains_twice_as_much() {
+        let now = Instant::now();
+        let spend = |budget: &mut Budget, denied, at| {
+            std::iter::from_fn(|| budget.spend(denied, at).ok()).count()
+        };
+        let mut budget = Budget::doubled();
+        assert_eq!(spend(&mut budget, Some(Reason::NotTls), now), 400);
+        assert_eq!(spend(&mut budget, Some(Reason::NotTls), now + ms(1000)), 2);
+        let mut budget = Budget::doubled();
+        assert_eq!(spend(&mut budget, None, now), 2000);
+        assert_eq!(spend(&mut budget, None, now + ms(1000)), 20);
     }
 
     #[test]
