@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! sandpiper-vmm boot (--root DIR | --disk IMAGE) --relay-fd N [--cpus N] [--mem MIB]
-//!                    [--die-with-parent] (--socket PATH | --jail DIR --uid N --gid N)
+//!                    [--die-with-parent]
+//!                    (--socket PATH | --jail DIR --uid N --gid N [--netns-fd N])
 //! sandpiper-vmm run  (--root DIR | --disk IMAGE) [--cpus N] [--mem MIB] [--timeout SECS]
 //!                    [--stdin] [--time] -- CMD [ARGS...]
 //! ```
@@ -20,10 +21,15 @@
 //! socket and passes it as descriptor `--relay-fd`; the VMM's relay (see
 //! `relay`) accepts the caller's connections there. `--socket` is where
 //! libkrun puts the guest agent's socket; a jailed VMM keeps it inside the
-//! jail. `run` is the M0 driver: it starts a `boot` child, talks to the
-//! guest agent through the relay, runs one command, prints its output, and
-//! destroys the machine. The host agent, `sandpiperd`, is the
-//! real driver; `run` stays for tests and development.
+//! jail. With `--netns-fd`, a jailed VMM joins the network namespace on that
+//! descriptor, which its caller made, and attaches the tap `sp-0` in it
+//! (DESIGN.md §4.2). Without it, the jail gets a new, empty namespace and the
+//! machine no network device.
+//!
+//! `run` is the M0 driver: it starts a `boot` child, talks to the guest agent
+//! through the relay, runs one command, prints its output, and destroys the
+//! machine. The host agent, `sandpiperd`, is the real driver; `run` stays for
+//! tests and development.
 //!
 //! `run` exits with the command's exit code (codes outside 0–255 become 255),
 //! 124 if the command timed out, or 125 if sandpiper itself failed. A command
@@ -75,6 +81,7 @@ struct Opts {
     gid: Option<u32>,
     socket: Option<String>,
     relay_fd: Option<i32>,
+    netns_fd: Option<i32>,
     cpus: u8,
     mem: u32,
     timeout: Duration,
@@ -95,6 +102,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         gid: None,
         socket: None,
         relay_fd: None,
+        netns_fd: None,
         cpus: 1,
         mem: 512,
         timeout: Duration::from_secs(30),
@@ -132,6 +140,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     val("--relay-fd")?
                         .parse()
                         .map_err(|_| "--relay-fd must be a number")?,
+                )
+            }
+            "--netns-fd" => {
+                o.netns_fd = Some(
+                    val("--netns-fd")?
+                        .parse()
+                        .map_err(|_| "--netns-fd must be a number")?,
                 )
             }
             "--cpus" => {
@@ -201,8 +216,9 @@ fn usage(err: &str) -> ExitCode {
         "usage: sandpiper-vmm boot (--root DIR | --disk IMAGE) --relay-fd N [--cpus N] [--mem MIB]"
     );
     eprintln!(
-        "                          [--die-with-parent] (--socket PATH | --jail DIR --uid N --gid N [--probe])"
+        "                          [--die-with-parent] (--socket PATH | --jail DIR --uid N --gid N"
     );
+    eprintln!("                          [--netns-fd N] [--probe])");
     eprintln!(
         "       sandpiper-vmm run (--root DIR | --disk IMAGE) [--timeout SECS] [--stdin] [--time] -- CMD [ARGS...]"
     );
@@ -216,6 +232,12 @@ fn need<'a>(v: &'a Option<String>, name: &str) -> io::Result<&'a str> {
 }
 
 fn boot(o: &Opts) -> io::Result<std::convert::Infallible> {
+    if o.netns_fd.is_some() && o.jail.is_none() {
+        return Err(io::Error::other("--netns-fd needs --jail"));
+    }
+    // Before the relay's listener moves to RELAY_FD, which may be this number.
+    let netns = o.netns_fd.map(take_netns).transpose()?;
+    let tap = netns.is_some();
     let listener = match o.relay_fd {
         Some(fd) => Some(take_relay_listener(fd)?),
         None if o.probe => None,
@@ -249,6 +271,7 @@ fn boot(o: &Opts) -> io::Result<std::convert::Infallible> {
                 gid,
                 o.die_with_parent,
                 listener.is_some(),
+                netns,
             )?;
             socket = Some(JAILED_SOCKET.to_owned());
             disk = Some(JAILED_DISK.to_owned());
@@ -303,8 +326,9 @@ fn boot(o: &Opts) -> io::Result<std::convert::Infallible> {
         exec_path: GUEST_AGENT,
         env: GUEST_ENV,
         run_as,
+        tap,
         breach: breach(o.breach)?,
-        before_enter: &|| before_enter(run_as.is_some(), disk.as_deref()),
+        before_enter: &|| before_enter(run_as.is_some(), tap, disk.as_deref()),
     })
 }
 
@@ -356,6 +380,25 @@ fn take_relay_listener(fd: libc::c_int) -> io::Result<UnixListener> {
     }
 }
 
+/// Take the network namespace's descriptor from `fd`, moved above the numbers
+/// the jail uses (`fd` may be [`RELAY_FD`] itself) and closed on exec.
+fn take_netns(fd: libc::c_int) -> io::Result<fs::File> {
+    if fd <= 2 {
+        return Err(io::Error::other("--netns-fd must be 3 or more"));
+    }
+    // SAFETY: fcntl and close on a descriptor the caller passed to us; the
+    // File owns only the new duplicate.
+    unsafe {
+        let moved = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, RELAY_FD + 1);
+        if moved < 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::other(format!("--netns-fd {fd}: {e}")));
+        }
+        libc::close(fd);
+        Ok(fs::File::from_raw_fd(moved))
+    }
+}
+
 /// Pass `listener` to a `boot` child at its own descriptor number; `boot`
 /// moves it to [`RELAY_FD`] itself. Nothing is moved in the child before
 /// exec: a `dup2` onto a fixed number could close a descriptor the spawn
@@ -377,7 +420,8 @@ fn pass_relay_listener(cmd: &mut Command, listener: &UnixListener) {
 }
 
 /// Enter the sandbox. The disk and the guest's socket then live at
-/// [`JAILED_DISK`] and [`JAILED_SOCKET`].
+/// [`JAILED_DISK`] and [`JAILED_SOCKET`]. With `netns`, the sandbox joins that
+/// network namespace.
 #[cfg(target_os = "linux")]
 fn enter_jail(
     jail: &Path,
@@ -386,14 +430,23 @@ fn enter_jail(
     gid: u32,
     lifeline: bool,
     relay: bool,
+    netns: Option<fs::File>,
 ) -> io::Result<()> {
-    let alive = sandbox::enter(jail, disk, uid, gid, lifeline, relay)?;
+    let alive = sandbox::enter(jail, disk, uid, gid, lifeline, relay, netns)?;
     thread::spawn(move || sandbox::exit_with_parent(alive));
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn enter_jail(_: &Path, _: &Path, _: u32, _: u32, _: bool, _: bool) -> io::Result<()> {
+fn enter_jail(
+    _: &Path,
+    _: &Path,
+    _: u32,
+    _: u32,
+    _: bool,
+    _: bool,
+    _: Option<fs::File>,
+) -> io::Result<()> {
     Err(io::Error::other("the VMM sandbox needs Linux"))
 }
 
@@ -413,7 +466,14 @@ fn probe_walls(_: u32, _: u32) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn before_enter(jailed: bool, disk: Option<&str>) -> io::Result<()> {
+fn before_enter(jailed: bool, tap: bool, disk: Option<&str>) -> io::Result<()> {
+    // libkrun opens the tap only when the guest starts its driver. If that
+    // fails, a libkrun thread panics and the VMM hangs until the caller's boot
+    // timeout. So look for the tap now. A tap owned by another uid is not seen
+    // here: it still ends in that timeout.
+    if tap {
+        sandbox::require_tap(krun::TAP)?;
+    }
     if jailed {
         let disk_size = match disk {
             Some(d) => fs::metadata(d)?.len(),
@@ -427,7 +487,7 @@ fn before_enter(jailed: bool, disk: Option<&str>) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn before_enter(_: bool, _: Option<&str>) -> io::Result<()> {
+fn before_enter(_: bool, _: bool, _: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
@@ -939,6 +999,41 @@ fn sanitize(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opts(args: &[&str]) -> Result<Opts, String> {
+        parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn netns_fd_is_parsed() {
+        assert_eq!(opts(&["--netns-fd", "7"]).unwrap().netns_fd, Some(7));
+        assert_eq!(opts(&[]).unwrap().netns_fd, None);
+        let refused = |args: &[&str]| opts(args).err().unwrap();
+        assert_eq!(refused(&["--netns-fd", "x"]), "--netns-fd must be a number");
+        assert_eq!(refused(&["--netns-fd"]), "--netns-fd needs a value");
+    }
+
+    #[test]
+    fn netns_fd_needs_the_jail() {
+        let args = ["--netns-fd", "7", "--disk", "d", "--socket", "s"];
+        let err = boot(&opts(&args).unwrap()).unwrap_err();
+        assert_eq!(err.to_string(), "--netns-fd needs --jail");
+    }
+
+    #[test]
+    fn netns_fd_moves_clear_of_the_jails_descriptors() {
+        let null = fs::File::open("/dev/null").unwrap();
+        // A number so high that no other test's `open` takes it.
+        // SAFETY: fcntl calls on descriptors made here.
+        let high = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 200) };
+        let flags = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let moved = take_netns(high).unwrap();
+        assert!(moved.as_raw_fd() > RELAY_FD);
+        assert_ne!(flags(moved.as_raw_fd()) & libc::FD_CLOEXEC, 0);
+        assert!(flags(high) < 0, "the number it came on is closed");
+        assert!(take_netns(high).is_err(), "not open");
+        assert!(take_netns(2).is_err(), "stdio");
+    }
 
     #[test]
     fn sanitize_escapes_and_cuts() {

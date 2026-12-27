@@ -36,6 +36,14 @@ mod ffi {
             envp: *const *const c_char,
         ) -> i32;
         pub fn krun_start_enter(ctx: u32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn krun_add_net_tap(
+            ctx: u32,
+            name: *const c_char,
+            mac: *const u8,
+            features: u32,
+            flags: u32,
+        ) -> i32;
         #[cfg(feature = "wall-tests")]
         pub fn krun_add_net_unixstream(
             ctx: u32,
@@ -64,6 +72,11 @@ pub enum Breach {
 
 #[cfg(feature = "wall-tests")]
 const KRUN_TSI_HIJACK_INET: u32 = 1;
+
+/// The tap of a machine with a network, in the VMM's network namespace. The
+/// host agent makes it there, for the machine's uid.
+#[cfg(target_os = "linux")]
+pub const TAP: &std::ffi::CStr = c"sp-0";
 
 fn check(what: &str, rc: i32) -> io::Result<i32> {
     if rc < 0 {
@@ -124,10 +137,28 @@ pub struct VmConfig<'a> {
     /// `krun_start_enter`, before it opens `/dev/kvm` and the disk: both
     /// must be usable by this uid.
     pub run_as: Option<(u32, u32)>,
+    /// Give the guest a network device on the tap `sp-0` (Linux only).
+    pub tap: bool,
     pub breach: Breach,
     /// Runs last, after libkrun is configured and before it takes over the
     /// process. The sandbox installs its seccomp filter here.
     pub before_enter: &'a dyn Fn() -> io::Result<()>,
+}
+
+/// Give the guest a network device on the tap [`TAP`].
+#[cfg(target_os = "linux")]
+fn add_tap(ctx: u32) -> io::Result<()> {
+    let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    // No features and no flags: NET_FLAG_DHCP_CLIENT would start a DHCP client
+    // in the guest.
+    // SAFETY: a NUL-terminated name and a six-byte MAC, alive for the call.
+    let rc = unsafe { ffi::krun_add_net_tap(ctx, TAP.as_ptr(), mac.as_ptr(), 0, 0) };
+    check("krun_add_net_tap", rc).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn add_tap(_: u32) -> io::Result<()> {
+    Err(io::Error::other("a tap needs Linux"))
 }
 
 /// Configure a microVM and enter it. On success this never returns: libkrun
@@ -167,7 +198,8 @@ pub fn boot(cfg: &VmConfig) -> io::Result<std::convert::Infallible> {
                 )?;
             }
         }
-        // No TSI: the guest gets vsock for the agent and no network at all.
+        // No TSI: the guest gets vsock for the agent, and no network unless
+        // there is a tap.
         check(
             "krun_disable_implicit_vsock",
             ffi::krun_disable_implicit_vsock(ctx),
@@ -178,6 +210,10 @@ pub fn boot(cfg: &VmConfig) -> io::Result<std::convert::Infallible> {
             _ => 0,
         };
         check("krun_add_vsock", ffi::krun_add_vsock(ctx, tsi))?;
+        // The first network device, so it is the guest's eth0.
+        if cfg.tap {
+            add_tap(ctx)?;
+        }
         #[cfg(feature = "wall-tests")]
         if let Breach::NetDevice(fd) = cfg.breach {
             let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
