@@ -621,3 +621,44 @@ test('machine.created with a policy that is not an object throws StreamError', a
     });
   }
 });
+
+const net = [
+  event('net.allowed', 3, { host: 'example.com', port: 443, address: '93.184.216.34' }),
+  event('net.denied', 4, { kind: 'name', host: 'example.org', reason: 'name-not-allowed' }),
+  event('net.denied', 5, { kind: 'connect', port: 22, address: '1.1.1.1', reason: 'a-reason-from-a-newer-host' }),
+  event('net.dropped', 6, { udp: 2, icmp: 0, ipv6: 9, connections: 0, other: 1 }),
+  event('net.down', 7, { reason: 'the host firewall table changed' }),
+];
+
+test('events() yields every network event and skips an unknown net type', async () => {
+  const end = event('machine.destroyed', 9, { reason: 'requested' });
+  await withServer((_req, res) => stream(res, [...net, event('net.invented', 8), end]), async client => {
+    assert.deepEqual(await all(client.events(id)), [...net, end]);
+  });
+});
+
+for (const [name, bad] of [
+  ['net.allowed without a port', event('net.allowed', 1, { host: 'a.com', address: '9.9.9.9' })],
+  ['net.denied with an unknown kind', event('net.denied', 1, { kind: 'other', reason: 'not-tls' })],
+  ['net.denied without a reason', event('net.denied', 1, { kind: 'name', host: 'a.com' })],
+  ['net.denied with a text port', event('net.denied', 1, { kind: 'connect', port: '443', reason: 'not-tls' })],
+  ['net.denied with a number host', event('net.denied', 1, { kind: 'name', host: 1, reason: 'not-tls' })],
+  ['net.dropped without a count', event('net.dropped', 1, { udp: 1, icmp: 0, ipv6: 0, connections: 0 })],
+  ['net.down without a reason', event('net.down', 1)],
+]) {
+  test(`${name} throws StreamError`, async () => {
+    await withServer((_req, res) => stream(res, [bad]), async client => {
+      await assert.rejects(all(client.events(id)), error =>
+        error instanceof StreamError && error.message.includes(`bad fields for ${bad.type}`));
+    });
+  });
+}
+
+test('a resumed exec skips the network events in the machine log', async () => {
+  await withServer((req, res) => {
+    if (req.method === 'POST') stream(res, [started]);
+    else stream(res, [...net, event('net.invented', 8), event('exec.exited', 9, { exec, code: 0, stdoutTruncated: false, stderrTruncated: false })]);
+  }, async client => {
+    assert.deepEqual((await all(client.machine(id).execStream(['true']))).map(e => e.type), ['exec.started', 'exec.exited']);
+  });
+});

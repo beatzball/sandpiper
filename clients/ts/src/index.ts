@@ -159,6 +159,14 @@ function check(value: unknown): SandpiperEvent | Skipped {
     case 'exec.exited': valid = strings('exec') && integer('code') && typeof event.stdoutTruncated === 'boolean' && typeof event.stderrTruncated === 'boolean'; break;
     case 'exec.timedout': valid = strings('exec') && integer('timeoutMs'); break;
     case 'exec.failed': valid = strings('exec', 'reason'); break;
+    case 'net.allowed': valid = strings('host', 'address') && integer('port'); break;
+    case 'net.denied':
+      valid = (event.kind === 'name' || event.kind === 'connect') && strings('reason') &&
+        (event.host === undefined || strings('host')) && (event.address === undefined || strings('address')) &&
+        (event.port === undefined || integer('port'));
+      break;
+    case 'net.dropped': valid = ['udp', 'icmp', 'ipv6', 'connections', 'other'].every(integer); break;
+    case 'net.down': valid = strings('reason'); break;
     default: return new Skipped(event.machine as string, event.seq as number);
   }
   if (!valid) throw invalid(`bad fields for ${type}`);
