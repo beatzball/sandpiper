@@ -224,6 +224,19 @@ it with 400. A template file:
 A pool that allows egress needs `sandpiper-proxy` beside `sandpiperd`, or
 `--proxy PATH`. Without it the host agent does not start.
 
+**Memory.** All machines share one proxy. It may use 128 MiB, plus 64 MiB for
+each machine of `--max-machines`: 1152 MiB for the default of 16. This is a
+ceiling. The proxy takes about 1 MiB at the start, and more only for
+connections: up to 58 MiB for a machine that fills all of its 128. Leave room
+for it beside the machines' own memory. Linux also has one limit for all TCP
+memory of a host, `net.ipv4.tcp_mem`, in pages. On a small host it is lower
+than this ceiling, and connections then get slow before the proxy is full.
+
+**Speed.** The proxy keeps little data for each connection, so one connection
+to a far site is slower than without it. At a round trip of 100 ms it gets
+about 1.2 MiB/s down and 0.7 MiB/s up. A program that opens several
+connections gets that for each one.
+
 **TLS only.** A connection must start with a TLS hello that names an allowed
 host. Plain HTTP and SSH are refused. A rule with `methods` or `pathPrefix`
 is refused with 501 until M2 part 3.

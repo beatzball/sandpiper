@@ -653,7 +653,7 @@ impl Manager {
                     resolver,
                     deny: given.clone(),
                     public_address: lookup,
-                    cgroup: cgroups.create_proxy()?,
+                    cgroup: cgroups.create_proxy(self.cfg.max_machines)?,
                 },
                 move |message: crate::proxy::Message| {
                     let Some(m) = manager.upgrade() else { return };

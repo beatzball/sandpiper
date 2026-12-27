@@ -28,8 +28,11 @@ const VMM_OVERHEAD_MIB: u64 = 256;
 /// Not the policy's `pids`: host cgroups see only VMM threads, so the guest
 /// enforces that one (§4.2).
 const MAX_PIDS: u32 = 1024;
-/// The egress proxy: it holds one host's connections, and never forks.
-const PROXY_MEM: u64 = 256 << 20;
+/// The egress proxy: it holds one host's connections, and never forks. Its
+/// memory limit follows the number of machines that the host takes, so that
+/// all of them can fill their connections at once: see [`proxy_memory`].
+const PROXY_MEM_BASE: u64 = 128 << 20;
+const PROXY_MEM_PER_MACHINE: u64 = 64 << 20;
 const PROXY_PIDS: u32 = 8;
 /// Disk I/O ceiling per machine.
 const IO_BPS: u64 = 200 << 20;
@@ -40,6 +43,15 @@ const IO_IOPS: u64 = 4000;
 pub struct Limits {
     pub cpus: u32,
     pub mem_mib: u32,
+}
+
+/// The most memory that the egress proxy may use, in bytes. A ceiling: it
+/// takes none of it at the start.
+fn proxy_memory(max_machines: usize) -> u64 {
+    let machines = u64::try_from(max_machines).unwrap_or(u64::MAX);
+    PROXY_MEM_PER_MACHINE
+        .saturating_mul(machines)
+        .saturating_add(PROXY_MEM_BASE)
 }
 
 pub struct Root {
@@ -150,7 +162,7 @@ impl Root {
 
     /// The egress proxy's group (DESIGN.md §4.2), with its own memory and
     /// process limits. One a previous run left behind is emptied first.
-    pub fn create_proxy(&self) -> io::Result<Group> {
+    pub fn create_proxy(&self, max_machines: usize) -> io::Result<Group> {
         let g = Group {
             path: self.base.join("proxy"),
         };
@@ -160,7 +172,7 @@ impl Root {
         }
         fs::create_dir(&g.path)?;
         let applied = g
-            .limit_memory(PROXY_MEM)
+            .limit_memory(proxy_memory(max_machines))
             .and_then(|()| write(&g.path.join("pids.max"), &PROXY_PIDS.to_string()));
         if let Err(e) = applied {
             let _ = g.remove();
@@ -270,4 +282,19 @@ fn whole_disk(path: &Path) -> io::Result<String> {
         sys
     };
     Ok(fs::read_to_string(disk.join("dev"))?.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_proxys_memory_limit_follows_the_number_of_machines() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(proxy_memory(0), 128 * MIB);
+        assert_eq!(proxy_memory(1), 192 * MIB);
+        assert_eq!(proxy_memory(16), 1152 * MIB);
+        // A number that no host has does not wrap round to a small limit.
+        assert_eq!(proxy_memory(usize::MAX), u64::MAX);
+    }
 }

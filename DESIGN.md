@@ -167,7 +167,10 @@ plane over mutual TLS.
 - Runs the **egress proxy** for its machines (§7.3, §8), as its own
   unprivileged user with a seccomp filter, never as root. The proxy holds
   every real key and CA key for the host, so it has per-machine connection
-  and rate limits, and its parsers are fuzzed. The host agent opens the
+  and rate limits, and its parsers are fuzzed. Its sockets have small, fixed
+  buffers, and its memory limit grows with the number of machines that the
+  host takes, so one machine's connections cannot use up the memory that all
+  share. The host agent opens the
   proxy's two sockets (TCP and DNS) inside each machine's network namespace
   and passes them to the proxy, so the proxy needs no privilege to enter
   namespaces. A proxy that dies is started again and gets every machine's
