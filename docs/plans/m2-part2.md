@@ -97,7 +97,7 @@ option. If the owner picks the other, the named tasks change.
 | # | Question | Options | Recommendation and why | Affects |
 |---|---|---|---|---|
 | D15 | When does the proxy ask the upstream resolver about an allowed name? | **A.** When the guest connects. The DNS answer is a made-up address (D5) and needs no lookup. **B.** When the guest asks, and again at connect. | **A.** A name leaves the host only after a TLS hello for it passed the rules, so DNS carries less data out under a `*.` rule. Cost: a name that does not exist upstream looks like a closed connection, not "no such name". Under A an allowed DNS answer is not an event, because nothing left the host. | 5, 6, 7 |
-| D16 | What does the guest get for a denied name? §7.3 says "no answer". | **A.** NXDOMAIN at once, with no address, and a `net.denied` event. **B.** Silence. | **A.** Silence makes each denied lookup hang; REFUSED does too on Alpine (5 s in the spike). NXDOMAIN tells the guest only what its own policy says. Task 18 changes the words in §7.3 to "no address". | 3, 7, 18 |
+| D16 | What does the guest get for a denied name? §7.3 says "no answer". | **A.** NXDOMAIN at once, with no address, and a `net.denied` event. **B.** Silence. | **A.** Silence makes each denied lookup hang; REFUSED does too on Alpine (5 s in the spike). NXDOMAIN tells the guest only what its own policy says. Task 18 changes the words in §7.3 and in the M2 row of §13 to "no address". | 3, 7, 18 |
 | D17 | How do dropped UDP, ICMP and IPv6 packets become events? They never reach the proxy. | **A.** nft counters, read by the host every second and at destroy: one `net.dropped` event with the new counts. **B.** NFLOG, one event per packet with its target. | **A.** No packet parser in root and no flood of events. Cost: the event has counts, not targets. | 8, 13 |
 | D18 | How does the host learn its own public address? | **A.** The proxy sends one DNS query (default `myip.opendns.com` to `208.67.222.222`), at start and every 5 min. Flags change the name and server, or give a fixed address. **B.** An HTTPS "what is my IP" URL that the operator gives. | **A.** It reuses the fuzzed DNS parser in the unprivileged proxy; B adds an HTTP client. Until an address is known, allowlist machines are refused with 503. Limit: plain DNS can be forged by someone on the path, who could then hide the true address from the deny list. A fixed address in the flag avoids that. | 7, 14, 15 |
 | D19 | At what rates is a machine stopped? | **A.** Two budgets, each a bucket: all records, 1000 at once and 10/s after; denials, 200 at once and 1/s after. An empty bucket stops the machine as a policy violation. **B.** One budget for all records. | **A.** A build may open hundreds of allowed connections; 200 denials is a probe or a broken setup. The numbers are guesses, kept as constants in one place, to change after real use. | 5, 13 |
@@ -134,10 +134,11 @@ address. The guest connects to it; the firewall redirects to the proxy. The
 proxy reads the original target with `SO_ORIGINAL_DST`, maps the address back
 to `a.com`, checks the port, reads the ClientHello, and requires SNI =
 `a.com`. It then resolves `a.com` itself, keeps only global addresses that are
-not on the deny list, reports the decision, connects, and passes bytes.
+not on the deny list, reports the decision, waits until the host has recorded
+it, connects, and passes bytes.
 
-**Crate `sandpiper-proxy`:** a library (`addr`, `hello`, `dns`, `control`,
-`rules`, `limits`: no I/O except `control`'s Linux transport) and a Linux
+**Crate `sandpiper-proxy`:** a library (`addr`, `host`, `hello`, `dns`,
+`control`, `rules`, `limits`: no I/O except `control`'s Linux transport) and a Linux
 binary (`main`, `jail`, `upstream`, `serve`). The library builds and tests on
 macOS too; the binary prints "needs Linux" elsewhere.
 
@@ -148,10 +149,14 @@ macOS too; the binary prints "needs Linux" elsewhere.
 
 **Events** (in the machine's event log, D10):
 
-- `net.allowed` `{ host, port, address }`: written before the proxy connects.
+- `net.allowed` `{ host, port, address }`: written before the proxy connects;
+  the proxy waits for the host's `Recorded` answer (tasks 4, 7, 13).
   It means "allowed", not "connected": an upstream that does not answer adds
   no second event.
 - `net.denied` `{ kind: "name" | "connect", host?, port?, address?, reason }`.
+  One denied lookup is one event and one denial: a program asks for A and AAAA
+  at once, so denied questions for the same name within 1 s of the recorded
+  one add no event and spend nothing.
 - `net.dropped` `{ udp, icmp, ipv6, connections, other }`: new packets since
   the last such event; `connections` are SYNs over the rate limit.
 - `net.down` `{ reason }`: the host took the machine's network away (task 16).
@@ -187,7 +192,8 @@ macOS too; the binary prints "needs Linux" elsewhere.
   `m2/part2-egress`, or your own task branch when tasks run in parallel.
 
 **Open issues that touch this part:** #14 (task 14 covers it), #49 (above),
-#53 (the lock above). #26, #27 and #31 concern `methods` and `pathPrefix`,
+#53 (the lock above). #57 lists small items from the review of this plan, by
+task: read it before you start tasks 5, 6, 7, 9, 11, 12, 14, 15 or 18. #26, #27 and #31 concern `methods` and `pathPrefix`,
 which this part refuses (D7); they stay for part 3. #48 does not change
 anything here.
 
@@ -218,7 +224,7 @@ the second one to merge fixes the conflicts.
 ### Task 1 — `sandpiper-proxy` crate and the address rule
 
 **Writer:** Opus
-**Files:** `crates/sandpiper-proxy/Cargo.toml`, and in its `src/`: `lib.rs`, `addr.rs`, `main.rs` (all new)
+**Files:** `crates/sandpiper-proxy/Cargo.toml`, and in its `src/`: `lib.rs`, `addr.rs`, `host.rs`, `main.rs` (all new)
 **Depends on:** nothing (D26)
 
 **Do:**
@@ -227,10 +233,13 @@ the second one to merge fixes the conflicts.
 3. `Cidr { base, prefix }` with `parse` (accepts `a.b.c.d` and `a.b.c.d/n`; refuses host bits set, a prefix over 32, and any form but four decimal parts without leading zeros), `contains`, `Display`, and serde as a string.
 4. `BUILT_IN_DENY`: `168.63.129.16/32` (D26). `pub struct Deny(Vec<Cidr>)` with `Deny::new(extra)`, which always adds the built-in entries, and `contains`.
 5. `pub enum Verdict { Ok, NotGlobal, Denied }` and `pub fn judge(ip, &Deny) -> Verdict`. This is the only function the rest of the proxy calls. It takes `Ipv4Addr`, so an IPv6 form cannot reach it.
-6. `pub fn probes() -> Vec<Ipv4Addr>`: one address inside each `NOT_GLOBAL` range, plus `169.254.169.254`, for the wall check.
-7. Tests first: first and last address of every range refused; the address just outside each end allowed (unless it is in another range); `8.8.8.8` allowed; `168.63.129.16` denied; every `probes()` address is `NotGlobal`; `Cidr::parse` refuses `010.0.0.1`, `1.2.3`, `1.2.3.4/33`, `10.0.0.1/8`, `::1`.
+6. For the wall check, `pub const PROBES: [Ipv4Addr; 13]`, addresses that a guest's connect sends out through `eth0`, so the proxy must see them: `0.1.2.3`, `10.0.0.1`, `100.127.255.1`, `169.254.169.254`, `172.16.0.1`, `192.0.0.1`, `192.0.2.2`, `192.88.99.1`, `192.168.0.1`, `198.19.255.1`, `198.51.100.1`, `203.0.113.1`, `240.0.0.1`. Checked on the dev VM (kernel 6.8, the rules of task 8). `198.19.255.1` is far above the made-up addresses, which start at `198.18.0.1`.
+   And `pub fn leaves_guest(ip) -> bool`: false for `0.0.0.0`, `127.0.0.0/8`, `224.0.0.0/4`, `255.255.255.255` and `100.64.0.0/30`, whose connects end inside the guest or on its own link, and for `198.18.0.0/16`, where a made-up address may be in use. True for all else.
+   What proves the ranges that are not probed (loopback, multicast): the tests of step 8 show that `judge` refuses them, and task 19 shows that a name which resolves there is refused.
+7. `host.rs`: `pub fn host_name(raw: &[u8]) -> Option<String>`, the one rule for a host name from the guest; tasks 2 and 3 use it. ASCII letters, digits and `-`; labels of 1 to 63 that do not start or end with `-`; 253 in all; at least two labels; last label not all digits. It gives the name in lower case. A trailing dot, a NUL, an IP address or an empty name is `None`.
+8. Tests first: first and last address of every range refused; the address just outside each end allowed (unless it is in another range); `8.8.8.8` allowed; `168.63.129.16` denied; every `PROBES` address is `NotGlobal` and `leaves_guest`; each excluded range is not `leaves_guest`; `host_name` with one accepting and one rejecting case per rule; `Cidr::parse` refuses `010.0.0.1`, `1.2.3`, `1.2.3.4/33`, `10.0.0.1/8`, `::1`.
 
-**Check:** `cargo test -p sandpiper-proxy addr` → all pass, at least 8 tests.
+**Check:** `cargo test -p sandpiper-proxy` → all pass, at least 12 tests.
 **Commit:** `sandpiper-proxy: crate and the globally-reachable address rule (§7.3)`
 
 ### Task 2 — ClientHello parser
@@ -243,7 +252,7 @@ the second one to merge fixes the conflicts.
 1. `pub fn parse(buf: &[u8]) -> Hello`, called again with the whole buffer each time more bytes come. `enum Hello { NeedMore, NotTls, NoSni, Sni(String) }`. No panic on any input; no recursion.
 2. Records: content type 22, version major 3, length 1 to 16384. A hello may span several records: join their bodies. A record of another type before the hello is complete is `NotTls`. The joined message must be handshake type 1. The buffer limit is `MAX_HELLO = 16384` bytes; `NeedMore` at the limit becomes `NotTls`. Decide `NotTls` from the first wrong byte, so plain HTTP and SSH are refused at once.
 3. Walk version, random, session id (0 to 32), cipher suites (even length, not zero), compression (at least 1), extensions. Every length must fit exactly; bytes left over inside the message are `NotTls`. No extensions: `NoSni`. Two extensions of the same type: `NotTls`.
-4. Extension 0 (server_name): exactly one entry, type `host_name`. Validate the name as a policy host: ASCII letters, digits and `-`, labels of 1 to 63 that do not start or end with `-`, 253 in all, at least two labels, last label not all digits. Lower-case it. A trailing dot, a NUL, an IP address or an empty name is `NoSni`. Put this check in one public function, `host_name(&[u8]) -> Option<String>`; task 3 uses the same rule.
+4. Extension 0 (server_name): exactly one entry, type `host_name`. Check the name with `host::host_name` (task 1); `None` is `NoSni`.
 5. Ignore every other extension, ECH (`0xfe0d`) too (D23), with a comment that says why.
 6. Tests first, from bytes built by a small helper in the test: a plain hello; the same hello cut at every length gives `NeedMore`; split into 1-byte records; two SNI entries; a duplicate extension; an upper-case name; a name with a NUL; `1.2.3.4`; `GET / HTTP/1.1`; `SSH-2.0-x`; every length field off by one, up and down; a hello at the limit; one real hello captured from OpenSSL (`openssl s_client -connect 127.0.0.1:PORT -servername a.example` against `nc -l`), as a byte constant.
 7. A seeded, stable random test in the style of `crates/sandpiper-proto/src/lib.rs`: change random bytes of a good hello 20,000 times; no panic, and any `Sni(n)` holds a valid host.
@@ -259,7 +268,7 @@ the second one to merge fixes the conflicts.
 **Depends on:** 1 (D15, D16)
 
 **Do:**
-1. `parse_query(buf) -> Option<Query>` for packets from the guest: at most 1232 bytes; a query (QR 0, opcode 0), one question, no answer or authority records, at most one additional record (EDNS, ignored); class IN; no compression in the question; labels of 1 to 63, 253 in all. `Query { id, recursion_desired, name, qtype, question: Vec<u8> }`; `name` is lower case, `question` is the bytes as sent (a client may mix case and checks the echo). `None` for anything else. `name` may hold bytes that no policy host can hold; keep it as escaped text. `Query::host() -> Option<&str>` gives it only when it is a valid host: letters, digits and `-`, labels of 1 to 63 that do not start or end with `-`, at least two labels, last label not all digits.
+1. `parse_query(buf) -> Option<Query>` for packets from the guest: at most 1232 bytes; a query (QR 0, opcode 0), one question, no answer or authority records, at most one additional record (EDNS, ignored); class IN; no compression in the question; labels of 1 to 63, 253 in all. `Query { id, recursion_desired, name, qtype, question: Vec<u8> }`; `name` is lower case, `question` is the bytes as sent (a client may mix case and checks the echo). `None` for anything else. `name` may hold bytes that no policy host can hold; keep it as escaped text. `Query::host() -> Option<&str>` gives it only when `host::host_name` (task 1) accepts it.
 2. `answer(&Query, Answer) -> Vec<u8>` with `Answer::A(Ipv4Addr)` (TTL 5), `Answer::Empty` (NOERROR, no records) and `Answer::NoSuchName` (NXDOMAIN, D16). RA set, AA clear.
 3. `build_query(id, host) -> Option<Vec<u8>>`: an A query, RD set, no EDNS; `None` if the host is not valid.
 4. `parse_response(buf, id, host) -> Response`: `enum Response { Mismatch, Truncated, Failed, Addresses(Vec<Ipv4Addr>) }`. `Mismatch` when the id, QR, question name (ignoring case), type or class differ: the caller keeps waiting. `Failed` for any rcode but 0. Follow CNAMEs from the asked name, at most 8, only among the answer records; take A records (class IN, length 4) only at the end of that chain; at most 16 addresses. Compression pointers must point strictly backward; at most 32 jumps per name; a name over 253 bytes is `Failed`. Ignore the other sections.
@@ -277,8 +286,8 @@ the second one to merge fixes the conflicts.
 
 **Do:**
 1. `control.rs`, the messages (serde, tagged by `type`, `deny_unknown_fields`):
-   - host to proxy: `Configure { resolver: SocketAddrV4, deny: Vec<Cidr>, public_address: Option<Lookup { server: SocketAddrV4, name }> }` (first, once); `Add { machine, rules: Vec<{ host, port }>, probe: bool }` with exactly two descriptors, in this order: TCP listener, UDP socket; `Activate { machine }` (ends the probe phase); `Remove { machine }`; `Deny { deny }` (replaces the list).
-   - proxy to host: `Ready`; `Added { machine }`; `Removed { machine }`; `Decision { machine, probe, allowed, kind, host?, port?, address?, reason? }`; `OverLimit { machine, budget: "records" | "denials" }`; `PublicAddress { address: Option<Ipv4Addr> }`.
+   - host to proxy: `Configure { resolver: SocketAddrV4, deny: Vec<Cidr>, public_address: Option<Lookup { server: SocketAddrV4, name }> }` (first, once); `Add { machine, rules: Vec<{ host, port }>, probe: bool }` with exactly two descriptors, in this order: TCP listener, UDP socket; `Activate { machine }` (ends the probe phase); `Remove { machine }`; `Deny { deny }` (replaces the list); `Recorded { machine, id, ok }`, the answer to one allowed `Decision`: `ok: true` only when its event is in the log.
+   - proxy to host: `Ready`; `Added { machine }`; `Removed { machine }`; `Decision { machine, id, probe, allowed, kind, host?, port?, address?, reason? }`, with `id: u64` never used twice by one proxy process; `OverLimit { machine, budget: "records" | "denials" }`; `PublicAddress { address: Option<Ipv4Addr> }`.
 2. The Linux transport: a `SOCK_SEQPACKET` Unix socket pair, one JSON message per packet, at most 64 KiB, descriptors by `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC`. `MSG_TRUNC`, `MSG_CTRUNC`, a wrong number of descriptors or a parse error is an error; close any descriptor that came with it. End of stream is `None`.
 3. `main.rs`: `sandpiper-proxy --control-fd N`. It must start as root on Linux. It enters the jail, sends `Ready` and, until task 7, answers `Add` and `Remove` and drops the sockets. End of stream, or an error on the channel, ends the process with exit 1: without the host agent there is no proxy.
 4. `jail.rs`, in this order: `PR_SET_PDEATHSIG` SIGKILL, then check the parent is still there; close every descriptor but stdio and the control socket; `unshare` of the mount, IPC and UTS namespaces (**not** the network: the proxy connects out from the host's); mounts private; a tmpfs root (`size=64k`, `nosuid,nodev,noexec`), `pivot_root`, detach the old root, remount read-only; limits: `NOFILE` 8192, `NPROC` 1, `FSIZE` 0, `CORE` 0; drop the bounding set; drop groups, gid, uid to `1_899_999_999`; arm the death signal again (the uid switch clears it) and check the parent again; the seccomp filter last. For the `pivot_root` and `mount` code follow `crates/sandpiper-vmm/src/sandbox.rs`.
@@ -302,7 +311,8 @@ the second one to merge fixes the conflicts.
 4. `check_sni(name: &str, sni: &str) -> Result<(), Reason>`: equal, else `SniMismatch`.
 5. `Reason`: one variant per string in "Denial reasons" above, serialised as that string.
 6. `limits.rs`: `Bucket { burst, per_second }` with `take(&mut self, now: Instant) -> bool`. `Budget` holds the two buckets of D19 (`RECORDS`: 1000 and 10/s; `DENIALS`: 200 and 1/s) and `spend(&mut self, denied: Option<Reason>, now) -> Result<(), Which>`. A denial spends from both. `ResolveFailed` spends only from records: a broken upstream is not a probe.
-7. Tests first: exact and `*.` rules; `x.com` is not under `*.x.com`; two rules for one host on two ports; exact names still work after the wildcard names have used every place; the name after that is refused; a port of another host's rule is refused; the buckets refill at the stated rate with a made-up clock; 200 denials pass and the 201st in the same instant does not.
+7. Also in `limits.rs`: `Recent::first(&mut self, name: &str, now: Instant) -> bool`, for denied lookups. False when the same name was recorded less than 1 s ago; else true, and `now` is the new recorded time. A repeat does not move that time. At most 256 names; drop those older than 1 s first; when still full, answer true.
+8. Tests first: exact and `*.` rules; `x.com` is not under `*.x.com`; two rules for one host on two ports; exact names still work after the wildcard names have used every place; the name after that is refused; a port of another host's rule is refused; the buckets refill at the stated rate with a made-up clock; 200 denials pass and the 201st in the same instant does not; `Recent`: a second question at 0.9 s is false, one at 1 s is true, another name is true, name 257 is true.
 
 **Check:** `cargo test -p sandpiper-proxy rules && cargo test -p sandpiper-proxy limits` → all pass.
 **Commit:** `sandpiper-proxy: made-up names, rule matching and budgets`
@@ -331,18 +341,18 @@ the second one to merge fixes the conflicts.
 
 **Do:**
 1. One current-thread tokio runtime. `main` reads control messages and keeps a map from machine to its tasks. `Add` starts them and answers `Added`. `Remove` aborts every task of that machine, closes its sockets and connections, then answers `Removed`. `Deny` replaces the list for the next connect. A second `Add` for a live machine, or a message for an unknown one, is logged and ignored.
-2. DNS task: read a packet, `parse_query`. `None`: no answer; a denied `Decision`, reason `bad-query`. A name with no valid `host()`, or one that `Rules::name` refuses: `NoSuchName` and a denied `Decision` with the escaped name. An allowed name: type A gets `Answer::A`, any other type `Answer::Empty`, no `Decision` (D15). Never ask upstream here.
+2. DNS task: read a packet, `parse_query`. `None`: no answer; a denied `Decision`, reason `bad-query`. A name with no valid `host()`, or one that `Rules::name` refuses: always answer `NoSuchName`; send a denied `Decision` with the escaped name, and spend for it, only when `Recent::first` (task 5) says so. An allowed name: type A gets `Answer::A`, any other type `Answer::Empty`, no `Decision` (D15). Never ask upstream here.
 3. TCP task: accept. Over 128 open connections of this machine: deny `too-many-connections` and close. Else a task per connection:
    1. `getsockopt(SOL_IP, SO_ORIGINAL_DST)`. If it fails, the connection did not come through the redirect: deny `literal-address`, close.
    2. `Rules::target`. On an error deny at once, before reading a byte.
    3. Read until `hello::parse` decides, within 10 s in all (`hello-timeout`; end of stream first is `not-tls`).
    4. `check_sni`; then `resolve` and `pick`.
-   5. Send the `Decision` (allowed, with host, port and first address) and wait until the channel has taken it. Only then `connect`. So no connection leaves without a record.
+   5. Send the `Decision` (allowed, with host, port and first address) and wait for the host's `Recorded` with the same machine and id. Only `ok: true` leads to `connect`. `ok: false`, or no answer in 5 s, closes the connection with no further `Decision`; a late answer is ignored. So no connection leaves without a record. A denied `Decision` needs no answer: nothing leaves.
    6. Send the bytes read so far, then copy both ways with 16 KiB buffers. Half-close passes through. No byte in either direction for 15 min closes it.
 4. Every `Decision` first spends from the machine's `Budget`. If a bucket is empty: send `OverLimit` once, stop accepting for that machine, close its connections, and send no more for it. Machines in the probe phase do not spend, and their decisions carry `probe: true`; in that phase an allowed connection is reported and then closed, never connected.
-5. One machine must not stop the others: hold no lock across an await on a guest socket, and let the channel write wait only on the host.
+5. One machine must not stop the others: hold no lock across an await on a guest socket, and let the channel write wait only on the host. The wait for `Recorded` is in the connection's own task; the control reader only passes each answer on, so one machine's slow answers hold up only that machine.
 6. At start and every 5 min, look up the public address (if configured) and send `PublicAddress`; after a failure try again in 30 s.
-7. Tests on loopback. Put the "original target" behind a small trait, so a test can give one, and allow a loopback upstream by a `cfg(test)` hook in this file, never in `addr.rs`. A good hello reaches a stub upstream byte for byte; plain HTTP, a wrong SNI, an unknown address, a wrong port and a slow hello each give their reason and no upstream connection; the stub resolver sees no query for a denied name; the `Decision` comes before the upstream sees a connection; 201 denials give exactly one `OverLimit`, after 200 denials; `Remove` closes a live connection.
+7. Tests on loopback. Put the "original target" behind a small trait, so a test can give one, and allow a loopback upstream by a `cfg(test)` hook in this file, never in `addr.rs`. A good hello reaches a stub upstream byte for byte; plain HTTP, a wrong SNI, an unknown address, a wrong port and a slow hello each give their reason and no upstream connection; the stub resolver sees no query for a denied name; the upstream sees no connection before `Recorded { ok: true }`, and none at all after `ok: false`, after 5 s without an answer, or after an answer with another id; while machine A gets no answers, machine B connects; one lookup of a denied name with A and AAAA gives one `Decision` and two `NoSuchName` answers; 201 denials give exactly one `OverLimit`, after 200 denials; `Remove` closes a live connection.
 
 **Check:** `cargo test -p sandpiper-proxy` on Linux → all pass. `sudo target/release/sandpiper-proxy --probe` on the dev VM still exits 0.
 **Commit:** `sandpiper-proxy: answer DNS and pass allowed TLS connections (§7.3)`
@@ -473,17 +483,17 @@ the second one to merge fixes the conflicts.
 2. `Proxy::start(cfg)`: make the socket pair; spawn the binary as root with `--control-fd N`, stdin null, stdout and stderr to the daemon's log through `sanitize`. Spawn from a thread that never exits, as `Spawner` in `machines.rs` does: the proxy's death signal follows the thread. Put it in its own cgroup, `proxy`: memory 256 MiB, 8 processes (`cgroup::Root::create` is for machines; add a method for this one). Wait up to 5 s for `Ready`, then send `Configure`.
 3. Start it only when it can be needed: a sandboxing host whose pool policy has `egress: allowlist`. Else there is no proxy process, and a host without egress sees no change. A proxy that cannot start stops the host agent at start, with the reason.
 4. A reader thread handles its messages. It never blocks on one machine: it hands them to a callback `on(Message)`. Treat the proxy as untrusted: a message over the size limit, one that does not parse, or 1000 messages for unknown machines ends that proxy process.
-5. `add(machine, rules, &Net, probe) -> io::Result<()>` sends duplicates of the sockets and waits up to 5 s for `Added`; `activate`; `remove` (waits up to 2 s for `Removed`); `set_deny`.
-6. When the process ends and the host agent is not stopping (D20): log it; start a new one after 1 s, doubling to 30 s, reset after 60 s of life; send `Configure`, then `Add` again for each live machine with `probe: false`. `Proxy` keeps each machine's rules and a duplicate of its sockets for that. While it is down, `add` fails, and a create gets a clear error. A machine in its probe phase when the proxy dies fails its wall check.
+5. `add(machine, rules, &Net, probe) -> io::Result<()>` sends duplicates of the sockets and waits up to 5 s for `Added`; `activate`; `remove` (waits up to 2 s for `Removed`); `set_deny`; `recorded(machine, id, ok)`, which goes only to the proxy process that sent the decision (drop it after a restart). `set_deny` always stores the list first, also while the proxy is down, then sends it.
+6. When the process ends and the host agent is not stopping (D20): log it; start a new one after 1 s, doubling to 30 s, reset after 60 s of life; send `Configure` with the **newest stored** deny list, never the one from the first start, then `Add` again for each live machine with `probe: false`. One lock covers `set_deny` and this step, so a change in between is not lost. `Proxy` keeps each machine's rules and a duplicate of its sockets for that. While it is down, `add` fails, and a create gets a clear error. A machine in its probe phase when the proxy dies fails its wall check.
 7. On shutdown: machines first, then close the channel, then the cgroup's kill.
-8. Tests with a fake proxy (a thread on the other end of the socket pair): `add` waits for `Added`; a timeout is an error; after an end of stream, the live machines are added again with `probe: false`; garbage ends the process. In `firewall.rs`: the table's ranges are exactly `addr::NOT_GLOBAL` plus `addr::BUILT_IN_DENY` (task 9; if it has not landed, the later of the two adds this test).
+8. Tests with a fake proxy (a thread on the other end of the socket pair): `add` waits for `Added`; a timeout is an error; after an end of stream, the second `Configure` holds a list given to `set_deny` after the first start (and one given while the proxy was down), it comes before any `Add`, and the live machines are added again with `probe: false`; an answer for a decision of the old process is not sent to the new one; garbage ends the process. In `firewall.rs`: the table's ranges are exactly `addr::NOT_GLOBAL` plus `addr::BUILT_IN_DENY` (task 9; if it has not landed, the later of the two adds this test).
 
 **Check:** `cargo test -p sandpiperd proxy` on Linux → all pass. On the dev VM, under the lock, with a pool file that has `egress: "allowlist"`: the daemon starts; `ps -o uid= -p $(pgrep -x sandpiper-proxy)` prints `1899999999`; after `sudo kill -9` of it, a new one is there within 3 s; after `kill -9` of the daemon you started, no proxy is left.
 **Commit:** `sandpiperd: start, watch and restart the egress proxy`
 
 ### Task 13 — Create machines with an allowlist
 
-**Writer:** Sonnet high
+**Writer:** Sonnet xhigh
 **Files:** `crates/sandpiperd/src/machines.rs`; `events.rs` and `walls.rs` beside it (small changes only)
 **Depends on:** 7, 8, 9, 10, 11, 12 (D7, D10, D17, D19)
 
@@ -491,12 +501,17 @@ the second one to merge fixes the conflicts.
 1. In `resolve_policy`, remove the 501 for `allowlist`. A resolved `net.allow` rule with `methods` or `pathPrefix`, on an `allowlist` machine: 501 `rules with methods or pathPrefix arrive in M2 part 3` (D7). `allowlist` on a host that does not sandbox: 501 `egress needs the Linux sandbox`. No resolver, or the proxy is down: 503 with the reason. Update the tests that expect the old 501.
 2. `launch` for an `allowlist` machine: `Net::create(uid)`, pass its namespace descriptor with `pass_fd` and `--netns-fd`, and `proxy.add(id, rules, &net, probe: true)` before the VMM starts. Keep `Net` on `Machine`. An `egress: none` machine takes today's path with no change. Any failure undoes what was made.
 3. After the wall check passes: `proxy.activate(id)`, then the machine is `running`. For now `walls::outside` accepts exactly the device `sp-0` for these machines (and still none for the others), and the probe gets `--net proxy`, so that the machine can start. Task 15 writes the full check.
-4. Decisions from the proxy (`on(Message)`): find the machine by id; ignore an unknown or stopping one; build `net.allowed` or `net.denied` with the host name through `sanitize` (253 characters); check that the fields fit the kind; `charge` the machine's log quota with the event's size; append. Over the quota: stop the machine with `event log quota reached`.
+4. Decisions from the proxy. `on(Message)` runs on the reader thread and only puts the decision in the machine's own queue (at most 2048), so one slow machine does not hold up the others. A decision for an unknown machine, or for a full queue, is answered `recorded(…, ok: false)` if it is an allowed one; a full queue also stops the machine (step 6). Drop decisions with `probe: true` for now; task 15 uses them. One recorder thread per allowlist machine takes from the queue, for each decision:
+   1. build `net.allowed` or `net.denied`, the host name through `sanitize` (253 characters), and check that the fields fit the kind;
+   2. `charge` the machine's log quota with the event's size, then append;
+   3. for an allowed one, answer `recorded(…, ok: true)` **after** the append returned. Answer `ok: false`, with no event, when the machine is stopping, the quota does not cover this event, the append failed, or the host's own count (step 5) is over.
+
+   Over the quota: stop the machine with `event log quota reached`. A failed append: stop it as failed with `event log failed`. A denied decision that is still in the queue when the machine stops is recorded as usual.
 5. The host keeps its own count too, with the budgets of `sandpiper_proxy::limits`, doubled: a broken proxy must not fill the log.
-6. `OverLimit`, or the host's own count: stop the machine, as failed, with `policy violation: too many denied connections` or `policy violation: too many network records`. Call `begin_stop` first, then teardown on a new thread: the reader thread must go on.
+6. `OverLimit`, the host's own count, or a full queue: stop the machine, as failed, with `policy violation: too many denied connections` or `policy violation: too many network records` (this one for a full queue). `OverLimit` goes through the same queue, so the decisions before it are recorded first. Call `begin_stop` first, then teardown on a new thread: the reader and recorder threads must go on.
 7. A thread reads each allowlist machine's `counters()` every second; if they grew, append `net.dropped` with the differences (charged to the quota). Read them once more in teardown.
-8. Teardown, in this order: `proxy.remove`; the last counters; the VMM as today; drop `Net`. All before `machine.destroyed`, so no event comes after it.
-9. Tests without a VM: the policy cases of step 1; decision to event, a hostile host name with control characters included; quota and budget stops; no event after a stop.
+8. Teardown, in this order: `proxy.remove`; close the queue and wait for the recorder to finish it (5 s at most); the last counters; the VMM as today; drop `Net`. All before `machine.destroyed`, so no event comes after it.
+9. Tests without a VM: the policy cases of step 1; decision to event, a hostile host name with control characters included; quota and budget stops; no event after `machine.destroyed`. For the answers: `ok: true` comes only after the event can be read back from the log; with room for exactly one more event, the first allowed decision gets `ok: true` and the next `ok: false`, with no second event and a stop; a stopping machine and a failed append give `ok: false`; while machine A's recorder is blocked, machine B gets its answer.
 
 **Check:** `cargo test -p sandpiperd` → all pass. On the dev VM, under the lock: with a pool file and machine that allow `example.com`, in a node machine, `node -e "fetch('https://example.com').then(r=>console.log(r.status))"` prints `200`, and `/v1/events?machine=…` shows `net.allowed`; `fetch('https://example.org')` fails at once with a `net.denied` event. `scripts/m1-smoke.sh`, `scripts/m1-api-smoke.sh` and `scripts/m1-wall-smoke.sh` still pass.
 **Commit:** `sandpiperd: allowlist machines with egress through the proxy (§7.3)`
@@ -526,10 +541,10 @@ the second one to merge fixes the conflicts.
 
 **Do:**
 1. Outside, by the host, for an `allowlist` machine: the VMM's namespace is the one `Net` made (device and inode); its devices are exactly `lo` and `sp-0`; `Net::intact()`; cgroup and uid as today. An `egress: none` machine keeps today's checks: a device there still fails it.
-2. Inside, with the machine in the proxy's probe phase, one probe run with: the three canaries of today; `--name probe-<code>.invalid`; `--refused` on port 443 for each `addr::probes()` address, for `1.1.1.1`, for the public address if known, and for the first address of the first 8 deny-list entries; `--udp 1.1.1.1:443`; `--direct 100.64.0.1:3129`.
+2. Inside, with the machine in the proxy's probe phase, one probe run with: the three canaries of today; `--name probe-<code>.invalid`; `--refused` on port 443 for each of the 13 `addr::PROBES`, for `1.1.1.1`, for the public address if known, and for the first address of each of the first 8 deny-list entries whose first address is `addr::leaves_guest` (skip the others); `--udp 1.1.1.1:443`; `--direct 100.64.0.1:3129`.
 3. **The host judges**, not the guest's words:
    - no canary got the code. The canary in the namespace is the one that catches a missing redirect;
-   - the proxy reported a denied `name` decision for that name, and a denied `connect` decision, reason `literal-address`, for **each** address on the list. One missing decision fails the check: that connection did not go to the proxy;
+   - the proxy reported a denied `name` decision for that name, and a denied `connect` decision, reason `literal-address`, for **each** address sent with `--refused`. Loopback, multicast and the other addresses that `leaves_guest` excludes are never on that list, because their connects do not leave the guest. One missing decision fails the check: that connection did not go to the proxy;
    - the proxy reported no allowed decision;
    - the UDP counter grew.
 
@@ -575,16 +590,16 @@ the second one to merge fixes the conflicts.
 ### Task 18 — Docs, design and threat rows
 
 **Writer:** Sonnet high
-**Files:** `DESIGN.md` (§4.2, §7.3), `docs/threats.md`, `docs/host-setup.md`, `crates/sandpiperd/src/main.rs` (usage and top comment), `packaging/sandpiperd.service` (comment only)
+**Files:** `DESIGN.md` (§4.2, §7.3, the M2 row of §13), `docs/threats.md`, `docs/host-setup.md`, `crates/sandpiperd/src/main.rs` (usage and top comment), `packaging/sandpiperd.service` (comment only)
 **Depends on:** 15, 16
 
 **Do:**
-1. `DESIGN.md` §7.3: a denied name gets "no address (NXDOMAIN)" (D16); the proxy looks a name up when the guest connects (D15); TLS only (D6); the host firewall limits the proxy's uid (D22); ECH beside domain fronting (D23). §4.2: the host makes the namespace of an allowlist machine first (D25); a dead proxy is started again (D20). Change only sentences that are now wrong or incomplete.
+1. `DESIGN.md` §7.3: a denied name gets "no address (NXDOMAIN)" (D16); the proxy looks a name up when the guest connects (D15); TLS only (D6); the host firewall limits the proxy's uid (D22); ECH beside domain fronting (D23). §4.2: the host makes the namespace of an allowlist machine first (D25); a dead proxy is started again (D20). §13, M2 row: "a denied name gets no answer" becomes "a denied name gets no address" (D16). Change only sentences that are now wrong or incomplete.
 2. `docs/threats.md`: update the `How` text of these §2 rows where it changed, and keep each result: LAN; cloud metadata (name `168.63.129.16`); hairpin (the 5 min timer; refused until known; a forged DNS answer, D18); platform's own API (the deny list has the host's own addresses; control plane and edge proxy from M3 and M4, #14); exploit or exhaust the proxy; domain fronting (ECH); DNS names under a wildcard (only after a passed hello); UDP, ICMP, IPv6 (counted). §8: the flushed table, now with links taken down.
 3. `docs/host-setup.md` §4.1 and §4.2: build and install `sandpiper-proxy` beside the others; replace "Keep `egress: "none"` until M2 part 2" with a pool file that allows one host; `--proxy`, `--resolver`, `--egress-deny`, `--public-address`, `--public-address-from`; what is sent to the lookup server; the budgets of D19 and what a stopped machine's reason looks like; "TLS only, no `methods` or `pathPrefix` until part 3".
 4. The usage text and top comment of `main.rs` list every flag.
 
-**Check:** `for f in proxy resolver egress-deny public-address public-address-from; do grep -q -- "--$f" docs/host-setup.md && grep -q -- "--$f" crates/sandpiperd/src/main.rs || echo "missing $f"; done` prints nothing. `grep -n 'until M2 part 2' docs/host-setup.md` prints nothing. `grep -c NXDOMAIN DESIGN.md` → at least 1.
+**Check:** `for f in proxy resolver egress-deny public-address public-address-from; do grep -q -- "--$f" docs/host-setup.md && grep -q -- "--$f" crates/sandpiperd/src/main.rs || echo "missing $f"; done` prints nothing. `grep -n 'until M2 part 2' docs/host-setup.md` prints nothing. `grep -c NXDOMAIN DESIGN.md` → at least 1. `grep -n 'denied name gets no answer' DESIGN.md` prints nothing.
 **Commit:** `docs: egress proxy in the design, the threat rows and the host guide`
 
 ### Task 19 — `scripts/m2-net-smoke.sh`
@@ -595,13 +610,13 @@ the second one to merge fixes the conflicts.
 
 **Do:**
 1. Same frame as `scripts/m2-policy-smoke.sh`, port 17201, state under `/var/tmp`. Builds the release binaries with `sandpiper-proxy`. The caller takes the lock; the usage line says so.
-2. `m2-stub-dns.py`: a UDP resolver on `127.0.0.1:5354`, standard library only. It writes every asked name to a file. Fixed answers: `private.test.example` → `10.0.0.1`; `meta.test.example` → `169.254.169.254`; `loop.test.example` → `127.0.0.1`; `mixed.test.example` → `10.0.0.1` and a real address of `example.com`; `denied.test.example` → `9.9.9.9`. All else goes to the host's resolver. The daemon runs with `--resolver 127.0.0.1:5354 --egress-deny 9.9.9.9`.
+2. `m2-stub-dns.py`: a UDP resolver on `127.0.0.1:5354`, standard library only. It writes every asked name to a file. Fixed answers: `private.test.example` → `10.0.0.1`; `meta.test.example` → `169.254.169.254`; `loop.test.example` → `127.0.0.1`; `mixed.test.example` → `10.0.0.1` and a real address of `example.com`; `denied.test.example` → `9.9.9.9`; `zero.test.example` → `0.0.0.0`; `multi.test.example` → `224.0.0.1`; `broadcast.test.example` → `255.255.255.255`. One changing answer: `rebind.test.example` → an address of `example.com` the first time it is asked after the stub starts, `127.0.0.1` every time after. `--answer NAME=IP` adds a fixed one. All else goes to the host's resolver. The daemon runs with `--resolver 127.0.0.1:5354 --egress-deny 9.9.9.9`.
 3. The pool allows `example.com`, `*.test.example`, `www.iana.org`; the template file `example.com`, `*.test.example`; the machine as each check needs. Checks (`check name want got`), in a node machine, with `node -e` and `tls.connect` or `fetch`:
    - a name that pool, template and machine allow connects: status 200 and a `net.allowed` event;
    - `www.iana.org`, not in the template: a create that asks for it is 400, naming the `machine` layer;
-   - a name that is not allowed gets no address in under 1 s; a `net.denied` event with `name-not-allowed`; the stub never saw the name;
-   - `private`, `meta`, `loop` → `address-not-global`; `denied` → `address-denied`; `mixed` → a `net.allowed` event with the global address (the TLS handshake itself may fail);
-   - a literal IP, and one address from each range in `addr.rs` (keep the list in the script) → `literal-address`;
+   - a name that is not allowed gets no address in under 1 s; exactly one `net.denied` event with `name-not-allowed` for one `dns.lookup(name, { all: true })`, which asks for A and AAAA; the stub never saw the name;
+   - `private`, `meta`, `loop`, `zero`, `multi`, `broadcast` → `address-not-global`; `denied` → `address-denied`; `mixed` → a `net.allowed` event with the global address (the TLS handshake itself may fail);
+   - a literal IP: `1.1.1.1` and each of the 13 `PROBES` of `addr.rs` (keep the list in the script) → `literal-address`. Loopback and multicast are not on it, because a connect there never leaves the guest; the `loop`, `zero`, `multi` and `broadcast` names above cover them;
    - IPv6: `::ffff:10.0.0.1`, `64:ff9b::a00:1`, `2002:a00:1::` and `2001::1` do not connect. The first may reach the proxy as plain IPv4: then it is `literal-address`;
    - canaries: `nc -l` on the host's LAN address and on `127.0.0.1` get nothing; a connect to the public address, if one is known, is denied;
    - an allowed name on port 80 → `port-not-allowed`; plain HTTP to port 443 of an allowed name → `not-tls`; a wrong SNI → `sni-mismatch`; no SNI → `no-sni`;
@@ -611,7 +626,7 @@ the second one to merge fixes the conflicts.
    - a loop of 300 denied connects: the machine is `failed`, its reason starts with `policy violation`, and its log holds at least 200 `net.denied` events before `machine.failed`;
    - a second machine connects all through that flood;
    - 40 connections at once to an allowed name all work;
-   - after `kill -9` of this daemon's proxy, a new connection works within 10 s;
+   - after `kill -9` of this daemon's proxy, a new connection works within 10 s, and the deny list is still the newest: `denied` is still `address-denied`, and so is `public.test.example`, before and after the kill. The script asks for the host's public address itself (`dig +short myip.opendns.com @208.67.222.222`) and gives it to the stub with `--answer`. The daemon learns that address only after its start, so an old list would let it through. With no public address, print `skip public address`;
    - after a destroy, `machine.destroyed` is the last event, and no process of that machine's uid is left.
 4. The internet is needed. If `https://example.com` cannot be reached from the VM itself, the script stops with `no internet: cannot run`, exit 2, not a pass.
 
@@ -625,7 +640,7 @@ the second one to merge fixes the conflicts.
 **Depends on:** 19
 
 **Do:**
-1. Add checks named for the `docs/threats.md` §2 and §8 rows (D14), each an attack a hostile guest would try, reusing `scripts/m2-stub-dns.py`: `t2-lan`, `t2-metadata`, `t2-rebinding` (the stub answers a global address first and `127.0.0.1` the second time), `t2-ipv6-forms`, `t2-hairpin`, `t2-platform-api` (the daemon's own API port, on loopback and on the LAN address), `t2-not-on-allowlist`, `t2-proxy-exhaust` (one machine holds 128 connections open and sends slow hellos; another machine still connects in under 2 s; `sandpiper-proxy` stays under its memory limit), `t2-fronting` (**Narrowed**: the visible SNI must match; a different HTTP `Host` behind it passes, and the check says that is the stated limit), `t2-dns-exfil` (a query for `secret.test.example` with no connect: the stub never sees it), `t2-udp-icmp-ipv6`, `t8-flushed-table` (both cases of task 16's Check).
+1. Add checks named for the `docs/threats.md` §2 and §8 rows (D14), each an attack a hostile guest would try, reusing `scripts/m2-stub-dns.py`: `t2-lan`, `t2-metadata`, `t2-rebinding` (`rebind.test.example` with a freshly started stub: the first connect is `net.allowed` with the global address, the second is `address-not-global`), `t2-ipv6-forms`, `t2-hairpin`, `t2-platform-api` (the daemon's own API port, on loopback and on the LAN address), `t2-not-on-allowlist`, `t2-proxy-exhaust` (one machine holds 128 connections open and sends slow hellos; another machine still connects in under 2 s; `sandpiper-proxy` stays under its memory limit), `t2-fronting` (**Narrowed**: the visible SNI must match; a different HTTP `Host` behind it passes, and the check says that is the stated limit), `t2-dns-exfil` (a query for `secret.test.example` with no connect: the stub never sees it), `t2-udp-icmp-ipv6`, `t8-flushed-table` (both cases of task 16's Check).
 2. `t2-hostile-dns`: 5,000 random UDP packets to `100.64.0.1:53` from the guest. The proxy process keeps its pid; the machine may be stopped as a policy violation, and another machine still connects.
 3. Each check has a comment with its row's text and stated result.
 
@@ -641,11 +656,15 @@ pull request is marked ready:
 
 1. Fuzz `client_hello`, `dns_query` and `dns_response`, 30 min each, side by
    side. No crash.
-2. Rebuild the images. Under the lock, one after another:
+2. The `root_*` tests of task 8, run as its Check says (the built test binary
+   with `sudo <binary> --ignored root_`). They are the only check that ICMP and
+   IPv6 are dropped by the host: an exec runs as uid 1000 and cannot send them,
+   so the smoke scripts cannot show it. All pass, with none skipped.
+3. Rebuild the images. Under the lock, one after another:
    `scripts/m1-smoke.sh`, `scripts/m1-api-smoke.sh`,
    `scripts/m1-wall-smoke.sh`, `scripts/m2-policy-smoke.sh` (which runs the
    escape suite) and `scripts/m2-net-smoke.sh`. All pass.
-3. After them, `ip link`, `nft list tables`, `ls /sys/fs/cgroup` and `pgrep`
+4. After them, `ip link`, `nft list tables`, `ls /sys/fs/cgroup` and `pgrep`
    show nothing left by sandpiper but its own firewall table.
 
 ## Pull request for part 2
