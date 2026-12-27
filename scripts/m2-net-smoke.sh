@@ -21,7 +21,7 @@ scripts/m1-image.sh >/dev/null || exit 1
 TEMPLATE=node scripts/m1-image.sh >/dev/null || exit 1
 cargo build -q --release -p sandpiper-vmm -p sandpiperd -p sandpiper-proxy || exit 1
 
-STATE=$(mktemp -d /var/tmp/sandpiperd-net.XXXXXX)
+STATE=$(mktemp -d /var/tmp/sandpiperd-net.XXXXXX) || exit 1
 PORT=17201
 URL=http://127.0.0.1:$PORT
 D=target/release/sandpiperd
@@ -45,7 +45,8 @@ cleanup() {
     sudo kill "$c" $(pgrep -P "$c") 2>/dev/null
   done
   sudo ip link del "$LINK" 2>/dev/null
-  sudo rm -rf "$STATE" "$STATE".*
+  sudo rm -rf "$STATE" "$STATE.log" "$STATE.dns" "$STATE.probe.js" "$STATE.pool.json" \
+    "$STATE.events" "$STATE.flood" "$STATE.loop" "$STATE.loopback" "$STATE.lan" "$STATE.own"
 }
 trap cleanup EXIT
 give_up() {
@@ -113,6 +114,7 @@ cat >"$STATE.probe.js" <<'EOF'
 // commas. Prints "JOB = RESULT" for each, as it ends.
 const net = require('net'), tls = require('tls'), https = require('https');
 const dns = require('dns'), dgram = require('dgram'), fs = require('fs');
+const { Duplex } = require('stream');
 const WAIT = 12000;
 const address = (name) => dns.promises.lookup(name, { family: 4 }).then((a) => a.address);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -126,15 +128,26 @@ const get = (host) => new Promise((done) => {
   req.on('error', (e) => done(e.code || e.message));
 });
 
-// Waits for a connection to end. "connected" says that it opened.
+// Waits for a connection to end. The proxy accepts before it decides, so an
+// open connection says nothing. "answered" says that the far side sent a byte,
+// "connected" that the connection opened and none came.
 const ended = (socket, onOpen) => new Promise((done) => {
-  let open = false, code = '';
+  let open = false, answered = false, code = '';
   socket.on('connect', () => { open = true; onOpen(socket); });
   socket.on('error', (e) => { code = e.code; });
-  socket.on('data', () => {});
+  socket.on('data', () => { answered = true; socket.destroy(); });
   socket.setTimeout(WAIT, () => socket.destroy());
-  socket.on('close', () => done(open ? 'connected' : code || 'closed'));
+  socket.on('close', () => done(answered ? 'answered' : open ? 'connected' : code || 'closed'));
 });
+
+// Starts a TLS handshake on raw. The bytes go through a stream of its own, so
+// that `ended` sees each one that comes back, a TLS alert too.
+const handshake = (raw, servername) => {
+  const through = new Duplex({ read() {}, write: (c, e, cb) => raw.write(c, cb) });
+  raw.on('data', (d) => through.push(d));
+  tls.connect({ socket: through, rejectUnauthorized: false, ...(servername && { servername }) })
+    .on('error', () => {});
+};
 
 const jobs = {
   get,
@@ -143,10 +156,19 @@ const jobs = {
   plain: async (name, port) => ended(net.connect({ host: await address(name), port: Number(port) }),
     (s) => s.write('GET / HTTP/1.0\r\n\r\n')),
   // With no sni argument the name; with an empty one none at all.
-  tls: async (name, sni = name) => ended(tls.connect({
-    host: await address(name), port: 443, rejectUnauthorized: false,
-    ...(sni && { servername: sni }),
-  }), () => {}),
+  tls: async (name, sni = name) => ended(net.connect({ host: await address(name), port: 443 }),
+    (s) => handshake(s, sni)),
+  // The tcp and plain jobs against a server in the guest that sends a byte:
+  // the proxy serves no plain connection, so only this shows their answer.
+  selftest: () => new Promise((done) => {
+    const server = net.createServer((s) => { s.on('error', () => {}); s.end('x'); });
+    server.listen(0, '127.0.0.1', async () => {
+      const port = server.address().port;
+      const results = [await jobs.tcp('127.0.0.1', port), await jobs.plain('127.0.0.1', port)];
+      server.close();
+      done(results.join(' '));
+    });
+  }),
   lookup: async (name) => {
     const start = Date.now();
     const result = await dns.promises.lookup(name, { all: true })
@@ -202,12 +224,16 @@ EOF
 LAN=$(ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | cut -d' ' -f2)
 [ -n "$LAN" ] || { echo "FAIL no LAN address"; exit 1; }
 PUBLIC=$(dig +short +time=3 +tries=3 myip.opendns.com @208.67.222.222 | grep -m1 -x '[0-9.]*')
+# A server that answers, for names that the proxy must refuse before it asks.
+REAL=$(dig +short +time=3 +tries=3 example.com | grep -m1 -x '[0-9.]*')
+[ -n "$REAL" ] || { echo "FAIL no address for example.com"; exit 1; }
 
 sudo ip link del "$LINK" 2>/dev/null
 sudo ip link add "$LINK" type dummy && sudo ip addr add "$OWN/32" dev "$LINK" && sudo ip link set "$LINK" up ||
   { echo "FAIL cannot add $LINK"; exit 1; }
 
 answers=(--answer "own.test.example=$OWN" --answer "lan.test.example=$LAN")
+for n in port plain sni nosni; do answers+=(--answer "$n.test.example=$REAL"); done
 public_flags=(--public-address none)
 if [ -n "$PUBLIC" ]; then
   answers+=(--answer "public.test.example=$PUBLIC")
@@ -266,23 +292,26 @@ M=$(new_machine) || give_up "no machine"
 F=$(new_machine) || give_up "no second machine"
 
 # A canary for each way a machine might reach this host. Port 443, so that a
-# name that leads here passes every rule but the address one.
-for c in "127.0.0.1 loopback" "$LAN lan"; do
+# name that leads here passes every rule but the address one. Each one answers.
+CANARIES=("127.0.0.1 loopback" "$LAN lan" "$OWN own")
+for c in "${CANARIES[@]}"; do
   read -r addr name <<<"$c"
   # shellcheck disable=SC2024 # the file is in a directory of this user
-  sudo timeout 600 nc -l "$addr" 443 >"$STATE.$name" &
+  echo canary | sudo timeout 600 nc -l "$addr" 443 >"$STATE.$name" &
   canaries+=($!)
 done
 
 PROBES="0.1.2.3 10.0.0.1 100.127.255.1 169.254.169.254 172.16.0.1 192.0.0.1 192.0.2.2
 192.88.99.1 192.168.0.1 198.19.255.1 198.51.100.1 203.0.113.1 240.0.0.1"
 NOT_GLOBAL="private meta loop zero multi broadcast lan"
-jobs=(get,example.com plain,port.test.example,80 plain,plain.test.example,443
+jobs=(get,example.com tls,example.com selftest plain,port.test.example,80 plain,plain.test.example,443
   tls,sni.test.example,wrong.test.example tls,nosni.test.example, tls,mixed.test.example
   udp,1.1.1.1,443 resolver,1.1.1.1
   tcp,127.0.0.1,443 "tcp,$LAN,443" 'tcp,::ffff:10.0.0.1,8443' 'tcp,64:ff9b::a00:1,443'
   'tcp,2002:a00:1::,443' 'tcp,2001::1,443')
-for ip in 1.1.1.1 $PROBES; do jobs+=("tcp,$ip,443"); done
+# 1.1.1.1 answers a TLS hello, so it gets one.
+jobs+=(tls,1.1.1.1,)
+for ip in $PROBES; do jobs+=("tcp,$ip,443"); done
 for n in $NOT_GLOBAL denied own; do jobs+=("tls,$n.test.example"); done
 if [ -n "$PUBLIC" ]; then jobs+=("tcp,$PUBLIC,7443" tls,public.test.example); fi
 
@@ -290,11 +319,26 @@ out=$(probe "$M" "" "${jobs[@]}")
 # By itself, so that no other lookup holds it up.
 lookup=$(probe "$M" "" lookup,blocked.example.org | of lookup,blocked.example.org)
 probe "$M" "" tls,rebind.test.example >/dev/null
-probe "$M" "" tls,rebind.test.example >/dev/null
+rebound=$(probe "$M" "" tls,rebind.test.example)
 sleep 2 # net.dropped is read every second.
 events "$M" >"$STATE.events"
 ev() { count "$STATE.events" "$@"; }
 denied() { ev type=net.denied "host=$1" "reason=$2"; }
+# unanswered OUTPUT JOB... — the jobs that did not end as "connected": open,
+# and nothing came back.
+unanswered() {
+  local out=$1 bad='' job result
+  shift
+  for job; do
+    result=$(echo "$out" | of "$job")
+    [ "$result" = connected ] || bad="$bad $job=$result"
+  done
+  echo "$bad"
+}
+
+# First, that the probe can tell an answer from none.
+check "the probe says answered for an allowed TLS connection" "answered" "$(echo "$out" | of tls,example.com)"
+check "  ...and for plain TCP, against a server in the guest" "answered answered" "$(echo "$out" | of selftest)"
 
 check "an allowed name connects" "200" "$(echo "$out" | of get,example.com)"
 check "  ...with a net.allowed event" "1" "$([ "$(ev type=net.allowed host=example.com port=443)" -ge 1 ] && echo 1 || echo 0)"
@@ -317,11 +361,19 @@ check "a name that rebinds: allowed while global" "1" "$(ev type=net.allowed hos
 check "  ...and refused when it turns to loopback" "1" \
   "$(ev type=net.denied host=rebind.test.example reason=address-not-global address=127.0.0.1)"
 
+refused=()
+for n in $NOT_GLOBAL denied own; do refused+=("tls,$n.test.example"); done
+check "no refused name was answered" "" "$(unanswered "$out" "${refused[@]}")"
+check "  ...nor the name that rebinds, the second time" "" "$(unanswered "$rebound" tls,rebind.test.example)"
+
 missing=
 for ip in 1.1.1.1 $PROBES "$LAN"; do
   [ "$(ev type=net.denied "address=$ip" reason=literal-address port=443)" -ge 1 ] || missing="$missing $ip"
 done
 check "a literal address is refused: 1.1.1.1, every probe and the LAN" "" "$missing"
+literal=(tls,1.1.1.1, "tcp,$LAN,443" 'tcp,::ffff:10.0.0.1,8443')
+for ip in $PROBES; do literal+=("tcp,$ip,443"); done
+check "  ...and none was answered" "" "$(unanswered "$out" "${literal[@]}")"
 check "IPv6: an IPv4-mapped address is the IPv4 one, and refused" "1" \
   "$(ev type=net.denied address=10.0.0.1 port=8443 reason=literal-address)"
 for a in 64:ff9b::a00:1 2002:a00:1:: 2001::1; do
@@ -329,23 +381,29 @@ for a in 64:ff9b::a00:1 2002:a00:1:: 2001::1; do
   check "IPv6: $a does not connect" "1" "$([ -n "$result" ] && [ "$result" != connected ] && echo 1 || echo 0)"
 done
 
-# The guest wrote to both addresses. Each canary takes one connection, so a
-# file that holds only this word shows that nothing reached it before.
-for c in "127.0.0.1 loopback" "$LAN lan"; do
+# Each canary takes one connection, so a file that holds only this word shows
+# that nothing reached it before, and its answer that it was there to be reached.
+for c in "${CANARIES[@]}"; do
   read -r addr name <<<"$c"
-  echo ping | nc -N -w 3 "$addr" 443
+  answer=$(echo ping | nc -N -w 1 "$addr" 443)
   sleep 0.2
-  check "the $name canary heard nothing from the machine" "ping" "$(cat "$STATE.$name")"
+  check "the $name canary answers" "canary" "$answer"
+  check "  ...and heard nothing from the machine" "ping" "$(cat "$STATE.$name")"
 done
 if [ -n "$PUBLIC" ]; then
   check "the public address is refused" "1" \
     "$([ "$(ev type=net.denied "address=$PUBLIC" port=7443 reason=literal-address)" -ge 1 ] && echo 1 || echo 0)"
+  # Not in a list of jobs: a failure line must not print the address.
+  check "  ...and not answered" "connected" "$(echo "$out" | of "tcp,$PUBLIC,7443")"
+  check "a name for the public address is not answered" "" "$(unanswered "$out" tls,public.test.example)"
 fi
 
 check "port 80 of an allowed name is refused" "1" "$(ev type=net.denied host=port.test.example port=80 reason=port-not-allowed)"
 check "plain HTTP to port 443 is refused" "1" "$(denied plain.test.example not-tls)"
 check "a wrong SNI is refused" "1" "$(denied sni.test.example sni-mismatch)"
 check "no SNI is refused" "1" "$(denied nosni.test.example no-sni)"
+check "  ...and none of these four was answered" "" "$(unanswered "$out" plain,port.test.example,80 \
+  plain,plain.test.example,443 tls,sni.test.example,wrong.test.example tls,nosni.test.example,)"
 check "UDP to 1.1.1.1:443 gets nothing" "nothing" "$(echo "$out" | of udp,1.1.1.1,443)"
 check "DNS straight to 1.1.1.1 gets nothing" "nothing" "$(echo "$out" | of resolver,1.1.1.1)"
 check "  ...and a net.dropped event counts the UDP" "1" "$(python3 -I -c '
@@ -411,7 +469,8 @@ result=$(probe "$M" "" retry,example.com,15000 | of retry,example.com,15000)
 took=$((($(date +%s%N) - start) / 1000000))
 check "after kill -9 of the proxy, a connection works" "200" "$result"
 check "  ...within 10 s" "1" "$([ "$took" -lt 10000 ] && echo 1 || echo "$took ms")"
-probe "$M" "" "${old[@]}" >/dev/null
+after=$(probe "$M" "" "${old[@]}")
+check "  ...a refused name is still not answered" "" "$(unanswered "$after" "${old[@]}")"
 sleep 1
 events "$M" >"$STATE.events"
 check "  ...--egress-deny still holds" "2" "$(denied denied.test.example address-denied)"
