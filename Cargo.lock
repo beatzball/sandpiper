@@ -399,6 +399,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandpiper-proxy"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "sandpiper-policy",
+ "sandpiper-seccomp",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sandpiper-seccomp"
 version = "0.0.0"
 dependencies = [

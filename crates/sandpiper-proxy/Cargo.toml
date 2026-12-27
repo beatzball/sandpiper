@@ -1,0 +1,17 @@
+[package]
+name = "sandpiper-proxy"
+version = "0.0.0"
+description = "The sandpiper egress proxy: the only way out of a machine that has a network."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+sandpiper-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+sandpiper-seccomp.workspace = true
