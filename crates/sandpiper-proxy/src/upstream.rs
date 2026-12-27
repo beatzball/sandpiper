@@ -3,11 +3,13 @@
 //! that passed. What the guest believes the address to be plays no part.
 
 use std::io;
+use std::mem::size_of;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use sandpiper_proxy::addr::{self, Deny, Verdict};
@@ -23,6 +25,30 @@ const MAX_JUDGED: usize = 4;
 const CONNECT_TIME: Duration = Duration::from_secs(5);
 /// For all addresses together.
 const CONNECT_TIME_IN_ALL: Duration = Duration::from_secs(10);
+
+/// The sizes that a socket asks for, in bytes. Linux doubles them, and counts
+/// its own overhead in the result.
+pub struct Buffers {
+    pub receive: libc::c_int,
+    pub send: libc::c_int,
+}
+
+/// Without a limit a buffer grows to several MiB, and all of them count
+/// against the memory of the one proxy that every machine shares. With these,
+/// a connection holds about 416 KiB in the kernel, so the 128 of a machine
+/// hold about 52 MiB. The host agent's limit for the proxy counts on that.
+///
+/// The guest is on this host, so a small buffer does not slow it down.
+pub const GUEST_BUFFERS: Buffers = Buffers {
+    receive: 16 * 1024,
+    send: 16 * 1024,
+};
+/// The far side may be 100 ms away, and then the buffer limits the speed.
+/// Most machines download more than they upload.
+pub const UPSTREAM_BUFFERS: Buffers = Buffers {
+    receive: 128 * 1024,
+    send: 48 * 1024,
+};
 
 /// The resolver gave no usable answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -167,11 +193,43 @@ pub async fn connect(judged: &Judged, port: u16) -> io::Result<TcpStream> {
 
 async fn connect_to(ip: Ipv4Addr, port: u16) -> io::Result<TcpStream> {
     let target = SocketAddr::from((ip, port));
-    let stream = TcpStream::connect(target).await?;
+    let socket = TcpSocket::new_v4()?;
+    limit_buffers(&socket, &UPSTREAM_BUFFERS)?;
+    let stream = socket.connect(target).await?;
     if stream.peer_addr()? != target {
         return Err(io::Error::other("connected to another address"));
     }
     Ok(stream)
+}
+
+/// For a test's own upstream, which [`pick`] refuses.
+#[cfg(test)]
+pub async fn connect_to_loopback(port: u16) -> io::Result<TcpStream> {
+    connect_to(Ipv4Addr::LOCALHOST, port).await
+}
+
+/// Sets the size of both buffers, and so stops the kernel from growing them.
+/// The connections that a listener accepts inherit this.
+pub fn limit_buffers(socket: &impl AsRawFd, buffers: &Buffers) -> io::Result<()> {
+    for (name, size) in [
+        (libc::SO_RCVBUF, buffers.receive),
+        (libc::SO_SNDBUF, buffers.send),
+    ] {
+        // SAFETY: the pointer and the length are those of `size`.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const size).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// The host's own public address, as `server` gives it for `name` (D18).
@@ -183,8 +241,6 @@ pub async fn public_address(server: SocketAddrV4, name: &str) -> Option<Ipv4Addr
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
-
     use tokio::net::TcpListener;
 
     use super::*;

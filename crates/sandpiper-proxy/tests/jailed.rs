@@ -4,10 +4,11 @@
 //! host agent asks for too.
 #![cfg(target_os = "linux")]
 
-use std::os::fd::AsRawFd;
+use std::net::{TcpListener, UdpSocket};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -23,7 +24,8 @@ impl Drop for Proxy {
 }
 
 /// It gets past `ready`, and its event loop runs under the syscall filter:
-/// the answer to a lookup needs a timer and a socket there.
+/// the answer to a lookup needs a timer and a socket there. It also takes a
+/// machine, which needs the right to set the size of a socket's buffers.
 #[test]
 #[ignore = "needs root"]
 fn root_the_jailed_binary_serves() {
@@ -41,15 +43,12 @@ fn root_the_jailed_binary_serves() {
     let _proxy = Proxy(command.spawn().unwrap());
     drop(theirs);
     let (tx, messages) = mpsc::channel();
-    let (to_proxy, from_proxy) = mpsc::channel::<ToProxy>();
+    let host = Arc::new(host);
+    let from_proxy = host.clone();
     thread::spawn(move || {
-        while let Ok(Some((message, _))) = host.recv::<ToHost>() {
-            let ready = message == ToHost::Ready {};
+        while let Ok(Some((message, _))) = from_proxy.recv::<ToHost>() {
             if tx.send(message).is_err() {
                 return;
-            }
-            if ready && let Ok(configure) = from_proxy.recv() {
-                host.send(&configure, &[]).unwrap();
             }
         }
     });
@@ -57,15 +56,25 @@ fn root_the_jailed_binary_serves() {
     assert_eq!(next(), Ok(ToHost::Ready {}));
     // Nothing listens there, so the lookup gives no address.
     let nowhere = "127.0.0.1:9".parse().unwrap();
-    to_proxy
-        .send(ToProxy::Configure {
-            resolver: nowhere,
-            deny: Vec::new(),
-            public_address: Some(Lookup {
-                server: nowhere,
-                name: "a.example".into(),
-            }),
-        })
-        .unwrap();
+    let configure = ToProxy::Configure {
+        resolver: nowhere,
+        deny: Vec::new(),
+        public_address: Some(Lookup {
+            server: nowhere,
+            name: "a.example".into(),
+        }),
+    };
+    host.send(&configure, &[]).unwrap();
     assert_eq!(next(), Ok(ToHost::PublicAddress { address: None }));
+
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let add = ToProxy::Add {
+        machine: "m1".into(),
+        rules: Vec::new(),
+        probe: false,
+    };
+    host.send(&add, &[tcp.as_fd(), dns.as_fd()]).unwrap();
+    let machine = "m1".into();
+    assert_eq!(next(), Ok(ToHost::Added { machine }));
 }

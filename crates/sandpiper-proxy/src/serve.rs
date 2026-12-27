@@ -334,7 +334,7 @@ impl Way {
         match self {
             Way::Judged(judged) => upstream::connect(judged, port).await,
             #[cfg(test)]
-            Way::Loopback => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await,
+            Way::Loopback => upstream::connect_to_loopback(port).await,
         }
     }
 }
@@ -360,6 +360,8 @@ impl Served {
         // They come blocking, and tokio needs them otherwise.
         listener.set_nonblocking(true)?;
         dns.set_nonblocking(true)?;
+        // Each connection it accepts has the same limit, from its first byte.
+        upstream::limit_buffers(&listener, &upstream::GUEST_BUFFERS)?;
         let listener = TcpListener::from_std(listener)?;
         let dns = UdpSocket::from_std(dns)?;
         let machine = Rc::new(Machine {
@@ -736,8 +738,9 @@ async fn copy(
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::AsFd;
+    use std::mem::ManuallyDrop;
+    use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::{AsFd, FromRawFd, RawFd};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -1166,6 +1169,63 @@ mod tests {
         stream.read_to_end(&mut got).unwrap();
         assert!(got == big);
         setup.assert_silent();
+    }
+
+    /// The sizes of the receive and the send buffer of the proxy's socket
+    /// between these two addresses. The proxy is a thread of this process, so
+    /// its sockets are among the descriptors here.
+    fn buffers(local: SocketAddr, peer: SocketAddr) -> (libc::c_int, libc::c_int) {
+        let end = Instant::now() + PATIENCE;
+        while Instant::now() < end {
+            for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                let fd: RawFd = entry.file_name().to_str().unwrap().parse().unwrap();
+                // SAFETY: this never closes the descriptor, and only asks for
+                // its addresses, which fails if it is no socket.
+                let socket = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) });
+                let ends = (socket.local_addr().ok(), socket.peer_addr().ok());
+                if ends == (Some(local), Some(peer)) {
+                    return (option(fd, libc::SO_RCVBUF), option(fd, libc::SO_SNDBUF));
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the proxy has no socket from {local} to {peer}");
+    }
+
+    fn option(fd: RawFd, name: libc::c_int) -> libc::c_int {
+        let mut value: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes into `value`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                (&raw mut value).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        value
+    }
+
+    #[test]
+    fn both_sockets_of_a_connection_have_small_buffers() {
+        let (setup, guest, upstream) = Setup::with_machine(&[HOST], false);
+        // Linux doubles the size that it is given.
+        let doubled = |b: upstream::Buffers| (2 * b.receive, 2 * b.send);
+        let small = doubled(upstream::GUEST_BUFFERS);
+        let mut stream = guest.connect();
+        let from = stream.local_addr().unwrap();
+        // Before the proxy has a byte of the hello.
+        assert_eq!(buffers(guest.tcp.into(), from), small);
+
+        stream.write_all(&hello_for(HOST)).unwrap();
+        setup.record("m1", setup.decision().id, true);
+        let far = upstream.accept();
+        let to_upstream = buffers(far.peer_addr().unwrap(), far.local_addr().unwrap());
+        assert_eq!(to_upstream, doubled(upstream::UPSTREAM_BUFFERS));
+        assert_eq!(buffers(guest.tcp.into(), from), small);
     }
 
     #[test]
