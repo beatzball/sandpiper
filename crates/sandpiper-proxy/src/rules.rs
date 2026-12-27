@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use sandpiper_policy::host_under;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::control::Rule;
 
@@ -21,7 +21,8 @@ pub const MAX_NAMES: usize = 4096;
 const FIRST_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 
 /// Why the proxy denied a name or a connection, as its event says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Reason {
     BadQuery,
     NameNotAllowed,
@@ -56,12 +57,6 @@ impl Reason {
             Reason::AddressNotGlobal => "address-not-global",
             Reason::AddressDenied => "address-denied",
         }
-    }
-}
-
-impl Serialize for Reason {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -274,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn every_reason_serialises_as_its_event_string() {
+    fn every_reason_is_its_event_string_in_json() {
         use Reason::*;
         for (reason, text) in [
             (BadQuery, "bad-query"),
@@ -292,7 +287,12 @@ mod tests {
             (AddressDenied, "address-denied"),
         ] {
             assert_eq!(serde_json::to_value(reason).unwrap(), text);
+            assert_eq!(
+                serde_json::from_value::<Reason>(text.into()).unwrap(),
+                reason
+            );
             assert_eq!(reason.as_str(), text);
         }
+        assert!(serde_json::from_str::<Reason>(r#""other""#).is_err());
     }
 }

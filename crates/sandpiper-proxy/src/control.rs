@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::addr::{Cidr, Verdict};
+use crate::rules::Reason;
 
 /// The most bytes in one message.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -91,7 +92,7 @@ pub enum ToHost {
         address: Option<Ipv4Addr>,
         /// Why it was denied.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
+        reason: Option<Reason>,
         /// Only in the probe phase, for a connection to a literal address:
         /// what [`crate::addr::judge`] says of it with the live deny list.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,7 +477,7 @@ mod tests {
             host: None,
             port: Some(443),
             address: Some(Ipv4Addr::new(10, 0, 0, 1)),
-            reason: Some("literal-address".into()),
+            reason: Some(Reason::LiteralAddress),
             verdict: Some(verdict),
         };
         vec![
@@ -499,7 +500,7 @@ mod tests {
                     host: Some("a.example".into()),
                     port: None,
                     address: None,
-                    reason: Some("name-not-allowed".into()),
+                    reason: Some(Reason::NameNotAllowed),
                     verdict: None,
                 },
                 r#"{"type":"decision","machine":"m1","id":7,"probe":false,"allowed":false,"kind":"name","host":"a.example","reason":"name-not-allowed"}"#,

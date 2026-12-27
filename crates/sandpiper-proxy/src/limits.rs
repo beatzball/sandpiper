@@ -1,6 +1,9 @@
-//! Budgets for one machine (D19). Each allowed or denied name or connection
-//! is a record in the event log, and the guest decides how many there are. A
-//! machine that empties a budget is stopped as a policy violation.
+//! Budgets for one machine (D19). Each denied name, and each allowed or denied
+//! connection, is a record in the event log, and the guest decides how many
+//! there are. A machine that empties a budget is stopped as a policy violation.
+//!
+//! An allowed lookup is not a record and spends nothing: nothing left the host
+//! (D15).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
