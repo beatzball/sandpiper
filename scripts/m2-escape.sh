@@ -306,12 +306,21 @@ const handshake = (raw, servername) => {
 
 const jobs = {
   get,
-  // Another job, and how long it took.
-  timed: async (kind, ...args) => {
-    const start = Date.now();
-    const result = await jobs[kind](...args);
-    const took = Date.now() - start;
-    return `${result} ${took < 2000 ? 'under 2 s' : `in ${took} ms`}`;
+  // One after another in one process, so that the start of node is in no
+  // time: three GETs of `name`, then a connection to `refused`, which the proxy
+  // refuses. The first time is that of the fastest GET, so that one pause of
+  // the guest does not count; a proxy that holds them up slows all three.
+  inturn: async (name, refused) => {
+    const under = (ms) => ms < 2000 ? 'under 2 s' : `in ${ms} ms`;
+    const timed = async (job) => {
+      const start = Date.now();
+      return [await job(), Date.now() - start];
+    };
+    const gets = [];
+    for (let i = 0; i < 3; i++) gets.push(await timed(() => get(name)));
+    const [result, took] = await timed(() => jobs.tls(refused));
+    const fastest = Math.min(...gets.map(([, ms]) => ms));
+    return `${gets.map(([status]) => status).join(' ')} ${under(fastest)}; ${result} ${under(took)}`;
   },
   tcp: (host, port) => ended(net.connect({ host, port: Number(port) }),
     (s) => s.write('SANDPIPER-CANARY')),
@@ -662,16 +671,15 @@ pid=$(proxy_pid)
 group=/sys/fs/cgroup$(cut -d: -f3 "/proc/$pid/cgroup")
 probe_start "$X" "$STATE.hold" hold,example.com,150
 holder=$!
-# B in two, both while X holds. The 2 s is for the proxy's own work: a name
-# that gives loopback goes through all that X shares with B (DNS, the hello,
-# the resolver, the address rule, the event), and nothing goes to the
-# internet. The real site then shows that B still gets out; its time is the
-# guest's own work and the internet's, so it has no limit.
-check "t2-proxy-exhaust: the proxy judges another machine's connection in under 2 s" \
-  "connected under 2 s" \
-  "$(probe "$B" timed,tls,loop.test.example | of timed,tls,loop.test.example)"
-check "t2-proxy-exhaust: and that machine still gets out" "200" \
-  "$(probe "$B" get,example.com | of get,example.com)"
+# B, while X holds. An allowed connection to the real site goes all the way:
+# the proxy resolves, connects and passes bytes. A refused one, for a name that
+# gives loopback, stays on this host. The fastest GET and the refused
+# connection each have 2 s.
+result=$(probe "$B" inturn,example.com,loop.test.example | of inturn,example.com,loop.test.example)
+check "t2-proxy-exhaust: another machine gets out: 3 GETs, the fastest in under 2 s" \
+  "200 200 200 under 2 s" "${result%%;*}"
+check "t2-proxy-exhaust: and a connection that the proxy refuses ends in under 2 s" \
+  "connected under 2 s" "${result#*; }"
 wait "$holder"
 read_events "$X"
 check "t2-proxy-exhaust: one machine holds 128 connections: of 150, 22 are refused" "22" \
@@ -679,16 +687,17 @@ check "t2-proxy-exhaust: one machine holds 128 connections: of 150, 22 are refus
 check "  ...and the 128 slow hellos are cut off" "128" "$(ev type=net.denied reason=hello-timeout)"
 events "$B" >"$STATE.other"
 # The two logs have the host's clock.
-check "  ...and both of the other machine's connections were while they were held" "1 1" "$(python3 -I -c '
+# The refused connection comes after the GETs, so its event inside the window
+# also says that all three had ended while X held.
+check "  ...and all of the other machine's connections were while they were held" "3 1" "$(python3 -I -c '
 import json, sys
 held, other = ([json.loads(l) for l in open(p) if l.strip()] for p in sys.argv[1:])
 full = max(e["time"] for e in held if e.get("reason") == "too-many-connections")
 cut = min(e["time"] for e in held if e.get("reason") == "hello-timeout")
 during = [e for e in other if full <= e["time"] < cut]
-print(int(any(e.get("host") == "loop.test.example" and e.get("reason") == "address-not-global"
-              for e in during)),
-      int(any(e["type"] == "net.allowed" and e["host"] == "example.com" for e in during)))' \
-  "$STATE.events" "$STATE.other")"
+print(sum(e["type"] == "net.allowed" and e["host"] == "example.com" for e in during),
+      sum(e.get("host") == "loop.test.example" and e.get("reason") == "address-not-global"
+          for e in during))' "$STATE.events" "$STATE.other")"
 check "t2-proxy-exhaust: the proxy has a memory limit" "1" \
   "$([ "$(sudo cat "$group/memory.max")" -gt 0 ] 2>/dev/null && echo 1 || echo 0)"
 check "t2-proxy-exhaust: it stayed under it" "1" \
