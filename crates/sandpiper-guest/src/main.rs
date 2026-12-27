@@ -11,6 +11,8 @@ mod confine;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod net;
+#[cfg(target_os = "linux")]
 mod view;
 
 #[cfg(target_os = "linux")]
@@ -22,12 +24,9 @@ fn main() {
         && mode == "probe"
     {
         std::process::exit(match what.as_str() {
-            "walls" => match rest {
-                [flag, pids, code, canaries @ ..] if flag == "--pids" => match pids.parse() {
-                    Ok(pids) => confine::probe_walls(pids, code, canaries),
-                    Err(_) => 2,
-                },
-                _ => 2,
+            "walls" => match confine::WallProbe::parse(rest) {
+                Some(probe) => confine::probe_walls(&probe),
+                None => 2,
             },
             _ => confine::probe(what),
         });
