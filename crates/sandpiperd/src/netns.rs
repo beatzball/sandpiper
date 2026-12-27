@@ -247,8 +247,14 @@ mod machine {
                 step("tap", make_device(&ns))?;
                 // The rules come before the link: no packet passes without
                 // them.
-                step("rules", nft(ns.as_fd(), &["-f", "-"], RULES))?;
+                #[cfg(not(feature = "wall-tests"))]
+                let rules = RULES;
+                #[cfg(feature = "wall-tests")]
+                let rules = &breach::rules();
+                step("rules", nft(ns.as_fd(), &["-f", "-"], rules))?;
                 let baseline = step("rules", listing(ns.as_fd()))?;
+                #[cfg(feature = "wall-tests")]
+                step("rules", breach::after_baseline(ns.as_fd()))?;
                 step("sp-0", tap_up())?;
                 let tcp = step("TCP listener", listen())?;
                 let udp = step(
@@ -283,6 +289,39 @@ mod machine {
         /// Take the machine's link down: nothing passes from then on.
         pub fn link_down(&self) -> io::Result<()> {
             inside(self.ns.as_fd(), || Interface::open(TAP)?.set_up(false))
+        }
+    }
+
+    /// Test builds only: open a wall of this namespace on purpose, to show
+    /// that the wall check catches it.
+    #[cfg(feature = "wall-tests")]
+    mod breach {
+        use super::*;
+
+        fn asked(wall: &str) -> bool {
+            std::env::var("SANDPIPER_BREAK_WALL").is_ok_and(|w| w == wall)
+        }
+
+        /// The rules to install. With `redirect`, nothing sends the guest's
+        /// connections to the proxy, and the namespace accepts them itself.
+        pub fn rules() -> String {
+            if !asked("redirect") {
+                return RULES.to_owned();
+            }
+            let (before, nat) = RULES.split_once("    chain nat {").expect("a nat chain");
+            let (_, after) = nat.split_once("    chain input {").expect("an input chain");
+            let lo = "iifname \"lo\" accept\n";
+            let open = format!("{lo}        iifname \"sp-0\" accept\n");
+            format!("{before}    chain input {{{}", after.replace(lo, &open))
+        }
+
+        /// With `rules`, one more rule than the baseline has.
+        pub fn after_baseline(ns: BorrowedFd) -> io::Result<()> {
+            if asked("rules") {
+                let add = ["add", "rule", "inet", "sandpiper", "input", "accept"];
+                nft(ns, &add, "")?;
+            }
+            Ok(())
         }
     }
 

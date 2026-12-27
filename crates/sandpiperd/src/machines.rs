@@ -304,8 +304,9 @@ pub struct Manager {
 #[cfg(target_os = "linux")]
 struct Link {
     net: Net,
-    /// Held over each report, so that no packet is reported twice.
-    seen: Mutex<Counters>,
+    /// Held over each report, so that no packet is reported twice. `None`
+    /// until the wall check has passed: before that, nothing is reported.
+    seen: Mutex<Option<Counters>>,
     /// Whether the last look at the table could not read it.
     unreadable: AtomicBool,
 }
@@ -315,14 +316,15 @@ impl Link {
     /// Record the packets the namespace refused since the last report (D17).
     fn report(&self, records: &record::Records) {
         let mut seen = self.seen.lock().expect("counters lock");
+        let Some(before) = *seen else { return };
         // A table that cannot be read is the watch's business (§4.2).
         let Ok(now) = self.net.counters() else {
             return;
         };
-        if let Some(data) = dropped(*seen, now) {
+        if let Some(data) = dropped(before, now) {
             records.write("net.dropped", data);
         }
-        *seen = now;
+        *seen = Some(now);
     }
 }
 
@@ -1007,69 +1009,68 @@ impl Manager {
     }
 
     /// The wall check (see `walls`): outside checks, then the inside probe
-    /// against fresh canaries. Returns what passed, for the record.
+    /// against fresh canaries and, for an `allowlist` machine, the egress
+    /// proxy. Returns what passed, for the record.
     #[cfg(target_os = "linux")]
     fn check_walls(&self, m: &Machine) -> std::result::Result<serde_json::Value, String> {
         use crate::walls;
         let supervisor = m.child.lock().expect("child lock").id();
         let vmm = walls::Vmm::of(supervisor).map_err(|e| e.to_string())?;
         let uid = m.uid.ok_or("a sandboxed machine has no uid")?;
-        let tap = m.policy.net.egress == Egress::Allowlist;
-        let mut passed: Vec<String> = walls::outside(&vmm, &m.id, uid, tap)?
+        let link = m.link.lock().expect("link lock").clone();
+        if link.is_some() != (m.policy.net.egress == Egress::Allowlist) {
+            return Err("the machine's network is not the one its policy gives".into());
+        }
+        let net = link.as_ref().map(|l| &l.net);
+        let mut passed: Vec<String> = walls::outside(&vmm, &m.id, uid, net)?
             .into_iter()
             .map(String::from)
             .collect();
         let canaries = walls::Canaries::open(&vmm).map_err(|e| format!("canaries: {e}"))?;
-        let targets = canaries.targets().map_err(|e| format!("canaries: {e}"))?;
-        let pids = m.policy.resources.pids;
-        let mut argv = vec![
-            "/sandpiper/guest".to_owned(),
-            "probe".to_owned(),
-            "walls".to_owned(),
-            "--pids".to_owned(),
-            pids.to_string(),
-        ];
-        if tap {
-            // The guest has one device, and every connect of its opens: the
-            // proxy takes it. The canaries judge, as before.
-            argv.extend(["--net".to_owned(), "proxy".to_owned()]);
-        }
-        argv.push(canaries.code.clone());
-        argv.extend(targets.iter().map(|(_, addr)| addr.clone()));
-        let (out, exit) = self
-            .probe(m, argv, pids)
-            .map_err(|e| format!("inside probe: {e}"))?;
-        // Judged by the host, whatever the probe printed.
-        match canaries.reached() {
-            Ok(Some(name)) => return Err(format!("a probe from inside reached the {name} canary")),
-            Ok(None) => {}
-            Err(e) => return Err(format!("canaries: {e}")),
-        }
-        // A probe that did not finish cleanly proves nothing.
-        if exit.timed_out || exit.stdout_truncated {
-            return Err("the inside probe did not finish".into());
-        }
-        // Every wall must be reported, as `<name> blocked`.
-        let line = |name: &str| {
-            out.lines()
-                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
-                .map(|rest| rest == "blocked")
+        let asked = walls::Asked {
+            pids: m.policy.resources.pids,
+            code: canaries.code.clone(),
+            canaries: canaries.targets().map_err(|e| format!("canaries: {e}"))?,
+            proxy: link.as_ref().map(|_| {
+                let (public, deny) = self.deny.for_wall_check();
+                walls::AskedProxy::new(&canaries.code, public, &deny)
+            }),
         };
-        for want in ["vsock", "net-devices", "pids-cgroup"] {
-            match line(want) {
-                Some(true) => passed.push(format!("guest:{want}")),
-                Some(false) => return Err(format!("{want} is open inside the guest")),
-                None => return Err(format!("the inside probe did not report {want}")),
+        let counters = |net: &Net| {
+            net.counters()
+                .map_err(|e| format!("the machine's packet counters: {e}"))
+        };
+        // Before the probe, so that no decision and no packet is missed.
+        let watched = match (&asked.proxy, net) {
+            (Some(proxy), Some(net)) => {
+                let decisions = self.records.watch_probe(&m.id).ok_or("no records")?;
+                Some((proxy, net, decisions, counters(net)?.udp))
             }
+            _ => None,
+        };
+        let (out, exit) = self
+            .probe(m, asked.argv(), asked.pids)
+            .map_err(|e| format!("inside probe: {e}"))?;
+        let mut found = walls::Found {
+            reached: canaries.reached().map_err(|e| format!("canaries: {e}"))?,
+            out,
+            exit,
+            decisions: Vec::new(),
+            udp: (0, 0),
+        };
+        // A reached canary decides alone, so nothing waits then.
+        if let Some((proxy, net, decisions, before)) = &watched
+            && found.reached.is_none()
+        {
+            let count = || Ok(net.counters()?.udp);
+            let (heard, after) = proxy.hear(decisions, *before, count)?;
+            found.decisions = heard;
+            found.udp = (*before, after);
         }
-        for (name, addr) in &targets {
-            if line(&format!("canary {addr}")).is_none() {
-                return Err(format!("the inside probe did not try the {name} canary"));
-            }
-            passed.push(format!("canary:{name}"));
-        }
-        if exit.code != 0 {
-            return Err(format!("the inside probe exited {}", exit.code));
+        passed.extend(walls::judge(&asked, &found)?);
+        if let Some(link) = &link {
+            // The probe's own packets are no event.
+            *link.seen.lock().expect("counters lock") = Some(counters(&link.net)?);
         }
         Ok(json!({"walls": passed}))
     }
@@ -1184,7 +1185,10 @@ impl Manager {
         // Test builds only: open a wall on purpose, to show the check
         // catches it.
         #[cfg(feature = "wall-tests")]
-        if let Ok(wall) = std::env::var("SANDPIPER_BREAK_WALL") {
+        if let Ok(wall) = std::env::var("SANDPIPER_BREAK_WALL")
+            // These two are walls of the namespace, which `netns` makes.
+            && !["redirect", "rules"].contains(&wall.as_str())
+        {
             cmd.args(["--break-wall", &wall]);
         }
         let cgroup = match uid {
@@ -2266,6 +2270,9 @@ mod record {
 
     /// The most messages that wait for one machine's recorder.
     pub const QUEUE: usize = 2048;
+    /// The most decisions that wait for one machine's wall check, which asks
+    /// for about 30.
+    pub const PROBE_QUEUE: usize = 256;
     /// The most bytes of a host name in an event.
     const MAX_HOST: usize = 253;
 
@@ -2316,6 +2323,8 @@ mod record {
     struct Route {
         queue: mpsc::SyncSender<Item>,
         records: Arc<Records>,
+        /// To the machine's wall check, while there is one.
+        probe: Option<mpsc::SyncSender<ToHost>>,
         /// Ends when the recorder has written all that was queued.
         done: mpsc::Receiver<()>,
     }
@@ -2467,6 +2476,7 @@ mod record {
             let route = Route {
                 queue,
                 records: Arc::clone(&records),
+                probe: None,
                 done,
             };
             self.routes
@@ -2476,16 +2486,43 @@ mod record {
             Ok(records)
         }
 
+        /// The decisions of the probe phase of `machine` from now on, for its
+        /// wall check. The channel ends when the machine stops, and after
+        /// more than [`PROBE_QUEUE`] that wait: some are lost then. `None` if
+        /// the machine has no recorder.
+        pub fn watch_probe(&self, machine: &str) -> Option<mpsc::Receiver<ToHost>> {
+            let mut routes = self.routes.lock().expect("routes lock");
+            let (probe, decisions) = mpsc::sync_channel(PROBE_QUEUE);
+            routes.get_mut(machine)?.probe = Some(probe);
+            Some(decisions)
+        }
+
+        fn to_wall_check(&self, machine: &str, decision: ToHost) {
+            let mut routes = self.routes.lock().expect("routes lock");
+            if let Some(route) = routes.get_mut(machine)
+                && let Some(probe) = &route.probe
+                && probe.try_send(decision).is_err()
+            {
+                route.probe = None;
+            }
+        }
+
         /// A message from the proxy, on the thread that reads from it: this
         /// only queues, and never waits for a machine. Gives the machine and
         /// the id of an allowed decision that cannot be queued: the caller
         /// answers it no.
         pub fn take(&self, from: u64, message: ToHost) -> Option<(String, u64)> {
             match message {
-                // The proxy waits for no answer to a decision of the probe
-                // phase. The wall check does not read them yet, so they are
-                // dropped here.
-                ToHost::Decision { probe: true, .. } => {}
+                // For the wall check, and never an event. The proxy waits for
+                // no answer to it.
+                ToHost::Decision {
+                    probe: true,
+                    ref machine,
+                    ..
+                } => {
+                    let machine = machine.clone();
+                    self.to_wall_check(&machine, message);
+                }
                 ToHost::Decision {
                     machine,
                     id,
@@ -2873,6 +2910,42 @@ mod record {
             assert_eq!(
                 answers,
                 [(1, false), (2, false), (3, false), (4, false), (5, false)]
+            );
+        }
+
+        #[test]
+        fn probe_decisions_go_to_the_wall_check_and_never_to_the_log() {
+            let w = World::new();
+            assert!(w.recorders.watch_probe("a").is_none());
+            w.open("a");
+            w.open("b");
+            let in_probe = |mut message: ToHost| {
+                if let ToHost::Decision { probe, .. } = &mut message {
+                    *probe = true;
+                }
+                message
+            };
+            // Before the check: nobody waits for it.
+            w.take(1, in_probe(denied("a", 1)));
+            let decisions = w.recorders.watch_probe("a").unwrap();
+            w.take(1, in_probe(denied("a", 2)));
+            w.take(1, in_probe(allowed("a", 3)));
+            w.take(1, in_probe(denied("b", 4)));
+            let got: Vec<ToHost> = decisions.try_iter().collect();
+            assert_eq!(got, [in_probe(denied("a", 2)), in_probe(allowed("a", 3))]);
+            assert!(w.answers.try_recv().is_err());
+
+            // One too many ends the channel, so that the check sees it.
+            for id in 0..=PROBE_QUEUE as u64 {
+                w.take(1, in_probe(denied("a", id)));
+            }
+            assert_eq!(decisions.iter().count(), PROBE_QUEUE);
+            // So does the end of the machine.
+            let decisions = w.recorders.watch_probe("a").unwrap();
+            assert_eq!(w.events("a"), []);
+            assert_eq!(
+                decisions.recv_timeout(SOON),
+                Err(mpsc::RecvTimeoutError::Disconnected)
             );
         }
 

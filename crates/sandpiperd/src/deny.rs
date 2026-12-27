@@ -185,6 +185,14 @@ impl HostDeny {
         self.lock().list.clone()
     }
 
+    /// The public address, if there is one and it is known, and the list,
+    /// both as of one moment. For the wall check, which must not print it.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub fn for_wall_check(&self) -> (Option<Ipv4Addr>, Vec<Cidr>) {
+        let state = self.lock();
+        (state.public, state.list.clone())
+    }
+
     pub fn public_address(&self) -> Status {
         let state = self.lock();
         match (state.mode, state.public) {
@@ -492,6 +500,7 @@ mod tests {
         assert_eq!(looked_up(&d, None), None);
         assert_eq!(d.public_address(), Status::Known);
         assert_eq!(d.list(), cidrs(&["1.1.1.1", "8.8.8.8"]));
+        assert_eq!(d.for_wall_check(), (Some(ip("8.8.8.8")), d.list()));
         // A new address takes the old one's place.
         assert_eq!(
             looked_up(&d, Some("8.8.4.4")),
