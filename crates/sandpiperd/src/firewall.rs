@@ -150,6 +150,8 @@ pub fn listing() -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use sandpiper_proxy::addr::{BUILT_IN_DENY, Cidr, NOT_GLOBAL};
+
     use super::*;
 
     /// All before the proxy's rules.
@@ -190,6 +192,23 @@ mod tests {
     }
 }
 ";
+
+    /// The table refuses what the proxy itself refuses, so that a bug in the
+    /// proxy's check reaches nothing more (D22).
+    #[test]
+    fn the_ranges_are_the_ones_the_proxy_refuses() {
+        let refused: Vec<Cidr> = table(None)
+            .lines()
+            .filter_map(|line| line.trim().split_once(" ip daddr ")?.1.split_once(' '))
+            .map(|(range, _)| Cidr::parse(range).unwrap())
+            .collect();
+        let want: Vec<Cidr> = NOT_GLOBAL
+            .iter()
+            .map(|(range, _)| *range)
+            .chain(BUILT_IN_DENY.iter().copied())
+            .collect();
+        assert_eq!(refused, want);
+    }
 
     #[test]
     fn table_without_a_resolver() {

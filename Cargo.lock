@@ -436,6 +436,7 @@ dependencies = [
  "rusqlite",
  "sandpiper-policy",
  "sandpiper-proto",
+ "sandpiper-proxy",
  "serde",
  "serde_json",
  "tokio",

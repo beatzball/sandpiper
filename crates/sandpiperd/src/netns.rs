@@ -127,10 +127,10 @@ fn request(name: &str) -> libc::ifreq {
     req
 }
 
-/// The namespace of one allowlist machine. Nothing in the host agent starts
-/// such a machine yet, so this part is built for its tests only. The task
-/// that first uses `Net` replaces `cfg(test)` with `pub use machine::Net`.
-#[cfg(test)]
+pub use machine::Net;
+
+/// The namespace of one allowlist machine. No create makes one yet, so what
+/// only the create path and the watch use is marked as not used.
 mod machine {
     use super::*;
     use std::fs;
@@ -228,6 +228,7 @@ mod machine {
 
     impl Net {
         /// Make the namespace of a machine whose VMM runs as `uid`.
+        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
         pub fn create(uid: u32) -> io::Result<Self> {
             Self::build(|_| make_tap(uid))
         }
@@ -272,16 +273,19 @@ mod machine {
 
         /// Whether the table still holds the rules it was made with. An
         /// error means it could not be read, or is gone.
+        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 16"))]
         pub fn intact(&self) -> io::Result<bool> {
             Ok(self.listing()? == self.baseline)
         }
 
+        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 13"))]
         pub fn counters(&self) -> io::Result<Counters> {
             let args = ["-j", "list", "counters", "table", "inet", "sandpiper"];
             parse_counters(&nft(self.ns.as_fd(), &args, "")?)
         }
 
         /// Take the machine's link down: nothing passes from then on.
+        #[cfg_attr(not(test), expect(dead_code, reason = "used by task 16"))]
         pub fn link_down(&self) -> io::Result<()> {
             inside(self.ns.as_fd(), || Interface::open(TAP)?.set_up(false))
         }

@@ -24,3 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-stream = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 base64 = "0.22"
+
+# The egress proxy's library: its control channel and address table.
+[target.'cfg(target_os = "linux")'.dependencies]
+sandpiper-proxy = { path = "../sandpiper-proxy" }

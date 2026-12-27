@@ -4,7 +4,7 @@
 //! ```text
 //! sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N]
 //!            [--cpus N] [--mem MIB] [--pool-policy PATH]
-//!            [--resolver IP[:PORT]] [--allow-weak-host]
+//!            [--resolver IP[:PORT]] [--proxy PATH] [--allow-weak-host]
 //! ```
 //!
 //! Templates are disk images at `<state>/templates/<name>.img`, each with
@@ -12,7 +12,9 @@
 //! pool policy is the `--pool-policy` file, which may only narrow what the
 //! flags allow; without one, machines have no network. `--resolver`
 //! is the DNS server the egress proxy asks (§7.3), port 53 if left out;
-//! without it, the first IPv4 `nameserver` in `/etc/resolv.conf`. The API
+//! without it, the first IPv4 `nameserver` in `/etc/resolv.conf`. `--proxy`
+//! is the egress proxy binary, `sandpiper-proxy` beside this one if left
+//! out; it runs only if the pool policy allows egress. The API
 //! token is read from `<state>/token`, made on first start. On Linux the
 //! host agent runs as root and sandboxes every VMM; setting
 //! `SANDPIPER_UNSANDBOXED=1` skips the sandbox, for development only.
@@ -32,6 +34,8 @@ mod machines;
 #[cfg(target_os = "linux")]
 mod netns;
 mod policy;
+#[cfg(target_os = "linux")]
+mod proxy;
 #[cfg(target_os = "linux")]
 mod walls;
 
@@ -63,6 +67,7 @@ struct Opts {
     mem: u32,
     pool_policy: Option<PathBuf>,
     resolver: Option<SocketAddrV4>,
+    proxy: Option<PathBuf>,
     allow_weak_host: bool,
 }
 
@@ -76,6 +81,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         mem: 512,
         pool_policy: None,
         resolver: None,
+        proxy: None,
         allow_weak_host: false,
     };
     let mut it = args.iter();
@@ -102,6 +108,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--pool-policy" => o.pool_policy = Some(val("--pool-policy")?.into()),
             "--resolver" => o.resolver = Some(parse_resolver(&val("--resolver")?)?),
+            "--proxy" => o.proxy = Some(val("--proxy")?.into()),
             "--allow-weak-host" => o.allow_weak_host = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -135,7 +142,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("sandpiperd: {e}");
             eprintln!(
-                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--resolver IP[:PORT]] [--allow-weak-host]"
+                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--resolver IP[:PORT]] [--proxy PATH] [--allow-weak-host]"
             );
             return ExitCode::from(2);
         }
@@ -181,10 +188,14 @@ fn run(o: Opts) -> io::Result<()> {
         let text = fs::read("/etc/resolv.conf").unwrap_or_default();
         first_ipv4_nameserver(&String::from_utf8_lossy(&text))
     });
-    let vmm = match o.vmm {
-        Some(p) => p,
-        None => std::env::current_exe()?.with_file_name("sandpiper-vmm"),
+    let beside = |given: Option<PathBuf>, name: &str| -> io::Result<PathBuf> {
+        match given {
+            Some(path) => Ok(path),
+            None => Ok(std::env::current_exe()?.with_file_name(name)),
+        }
     };
+    let vmm = beside(o.vmm, "sandpiper-vmm")?;
+    let proxy = beside(o.proxy, "sandpiper-proxy")?;
     #[cfg(feature = "wall-tests")]
     {
         eprintln!("sandpiperd: TEST BUILD (wall-tests): never use this binary for real machines");
@@ -206,6 +217,7 @@ fn run(o: Opts) -> io::Result<()> {
             max_machines: o.max_machines,
             pool,
             resolver,
+            proxy,
         },
         Arc::clone(&log),
     )?;
@@ -251,6 +263,8 @@ fn run(o: Opts) -> io::Result<()> {
             if !m.wait_empty(Duration::from_secs(15)) {
                 eprintln!("sandpiperd: some machines were still stopping at exit");
             }
+            // After the machines: they may use it until the end.
+            m.stop_proxy();
         })
         .await;
         let _ = drain_tx.send(());

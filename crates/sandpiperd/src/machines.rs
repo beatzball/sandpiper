@@ -36,6 +36,8 @@ use sandpiper_proto::{
 use serde_json::json;
 
 use crate::events::{Log, now_ms};
+#[cfg(target_os = "linux")]
+use crate::proxy::Proxy;
 use crate::{ids, policy};
 
 /// Per-machine uids and gids are `UID_BASE + slot`: far above login users,
@@ -83,6 +85,9 @@ pub struct Config {
     pub pool: Policy,
     /// The upstream DNS resolver of the egress proxy (§7.3), if one is known.
     pub resolver: Option<SocketAddrV4>,
+    /// The `sandpiper-proxy` binary.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub proxy: PathBuf,
 }
 
 /// An error with the HTTP status it maps to.
@@ -247,6 +252,10 @@ pub struct Manager {
     degraded: Mutex<Option<String>>,
     #[cfg(target_os = "linux")]
     cgroups: Option<crate::cgroup::Root>,
+    /// Set only on a host that may give a machine egress: a sandboxing one
+    /// whose pool allows it.
+    #[cfg(target_os = "linux")]
+    proxy: std::sync::OnceLock<Proxy>,
 }
 
 pub struct CreateRequest {
@@ -341,6 +350,8 @@ impl Manager {
             degraded: Mutex::new(None),
             #[cfg(target_os = "linux")]
             cgroups,
+            #[cfg(target_os = "linux")]
+            proxy: std::sync::OnceLock::new(),
         });
         #[cfg(target_os = "linux")]
         if m.cfg.sandbox {
@@ -363,6 +374,10 @@ impl Manager {
                     }
                 })
                 .expect("spawn thread");
+            // After the firewall table, which limits the proxy's uid (D22).
+            if m.cfg.pool.net.egress == Egress::Allowlist {
+                m.start_proxy()?;
+            }
         }
         let reaper = Arc::downgrade(&m);
         thread::Builder::new()
@@ -376,6 +391,37 @@ impl Manager {
             })
             .expect("spawn thread");
         Ok(m)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_proxy(&self) -> io::Result<()> {
+        let Some(cgroups) = &self.cgroups else {
+            return Ok(());
+        };
+        let proxy = match self.cfg.resolver {
+            // The start has warned already (#57).
+            None => Proxy::without_resolver(),
+            Some(resolver) => Proxy::start(
+                crate::proxy::Config {
+                    binary: self.cfg.proxy.clone(),
+                    resolver,
+                    deny: Vec::new(),
+                    cgroup: cgroups.create_proxy()?,
+                },
+                // No machine has egress yet, so no message needs an answer.
+                |_| {},
+            )?,
+        };
+        let _ = self.proxy.set(proxy);
+        Ok(())
+    }
+
+    /// Stop the egress proxy. For shutdown, once the machines are gone.
+    pub fn stop_proxy(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = self.proxy.get() {
+            proxy.shutdown();
+        }
     }
 
     pub fn create(&self, req: CreateRequest) -> Result<serde_json::Value> {
@@ -729,7 +775,6 @@ impl Manager {
         cmd: &mut Command,
         resources: &Resources,
     ) -> io::Result<Option<CgroupGroup>> {
-        use std::os::unix::process::CommandExt;
         let Some(root) = &self.cgroups else {
             return Ok(None);
         };
@@ -740,20 +785,7 @@ impl Manager {
                 mem_mib: resources.memory_mb,
             },
         )?;
-        let procs = group.procs()?;
-        // SAFETY: the closure makes one write(2) call, which is safe
-        // between fork and exec. `procs` stays open in the parent until
-        // after spawn, and it is close-on-exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                let fd = procs.as_raw_fd();
-                if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            });
-        }
+        group.join(cmd)?;
         Ok(Some(group))
     }
 
@@ -1133,6 +1165,10 @@ impl Manager {
     /// destroy every machine. For shutdown.
     pub fn destroy_all(&self, reason: &str) {
         self.stopping.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = self.proxy.get() {
+            proxy.stop_restarts();
+        }
         // A create that finishes later sees `stopping` and cleans up itself.
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.creating.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
@@ -1595,7 +1631,7 @@ impl Drop for ShutdownOnDrop {
 /// Keep `fd` open across exec in the child, at the same number. Nothing
 /// else moves: a `dup2` onto a fixed number could close a descriptor the
 /// spawn itself still uses.
-fn pass_fd(cmd: &mut Command, fd: i32) {
+pub(crate) fn pass_fd(cmd: &mut Command, fd: i32) {
     use std::os::unix::process::CommandExt;
     // SAFETY: one fcntl call, which is safe between fork and exec.
     unsafe {

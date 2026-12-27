@@ -6,12 +6,16 @@
 //! cgroup is the base: the agent moves itself into `<base>/agent`, because a
 //! cgroup that hands controllers to children may hold no processes itself.
 //! Run any other way (by hand, for development), the base is
-//! `/sys/fs/cgroup/sandpiper`. Machines are `<base>/<machine id>`.
+//! `/sys/fs/cgroup/sandpiper`. Machines are `<base>/<machine id>`, and the
+//! egress proxy is `<base>/proxy`.
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -24,6 +28,9 @@ const VMM_OVERHEAD_MIB: u64 = 256;
 /// Not the policy's `pids`: host cgroups see only VMM threads, so the guest
 /// enforces that one (§4.2).
 const MAX_PIDS: u32 = 1024;
+/// The egress proxy: it holds one host's connections, and never forks.
+const PROXY_MEM: u64 = 256 << 20;
+const PROXY_PIDS: u32 = 8;
 /// Disk I/O ceiling per machine.
 const IO_BPS: u64 = 200 << 20;
 const IO_IOPS: u64 = 4000;
@@ -118,29 +125,43 @@ impl Root {
         fs::create_dir(&path)?;
         let g = Group { path };
         let set = |file: &str, value: String| write(&g.path.join(file), &value);
-        let applied = set(
-            "memory.max",
-            ((u64::from(limits.mem_mib) + VMM_OVERHEAD_MIB) << 20).to_string(),
-        )
-        .and_then(|()| match set("memory.swap.max", "0".into()) {
-            // No swap accounting: there is no swap to limit.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            r => r,
-        })
-        .and_then(|()| set("pids.max", MAX_PIDS.to_string()))
-        .and_then(|()| {
-            set(
-                "cpu.max",
-                format!("{} 100000", u64::from(limits.cpus) * 100_000),
-            )
-        })
-        .and_then(|()| match &self.disk {
-            Some(disk) => set(
-                "io.max",
-                format!("{disk} rbps={IO_BPS} wbps={IO_BPS} riops={IO_IOPS} wiops={IO_IOPS}"),
-            ),
-            None => Ok(()),
-        });
+        let applied = g
+            .limit_memory((u64::from(limits.mem_mib) + VMM_OVERHEAD_MIB) << 20)
+            .and_then(|()| set("pids.max", MAX_PIDS.to_string()))
+            .and_then(|()| {
+                set(
+                    "cpu.max",
+                    format!("{} 100000", u64::from(limits.cpus) * 100_000),
+                )
+            })
+            .and_then(|()| match &self.disk {
+                Some(disk) => set(
+                    "io.max",
+                    format!("{disk} rbps={IO_BPS} wbps={IO_BPS} riops={IO_IOPS} wiops={IO_IOPS}"),
+                ),
+                None => Ok(()),
+            });
+        if let Err(e) = applied {
+            let _ = g.remove();
+            return Err(e);
+        }
+        Ok(g)
+    }
+
+    /// The egress proxy's group (DESIGN.md §4.2), with its own memory and
+    /// process limits. One a previous run left behind is emptied first.
+    pub fn create_proxy(&self) -> io::Result<Group> {
+        let g = Group {
+            path: self.base.join("proxy"),
+        };
+        if g.path.exists() {
+            let _ = g.kill();
+            g.remove()?;
+        }
+        fs::create_dir(&g.path)?;
+        let applied = g
+            .limit_memory(PROXY_MEM)
+            .and_then(|()| write(&g.path.join("pids.max"), &PROXY_PIDS.to_string()));
         if let Err(e) = applied {
             let _ = g.remove();
             return Err(e);
@@ -155,12 +176,34 @@ pub struct Group {
 }
 
 impl Group {
-    /// Open `cgroup.procs` for a child to write `0` into before it execs,
-    /// so it starts inside the group.
-    pub fn procs(&self) -> io::Result<fs::File> {
-        fs::OpenOptions::new()
+    /// Make the child of `cmd` start inside the group: it writes `0` into
+    /// `cgroup.procs` before it execs.
+    pub fn join(&self, cmd: &mut Command) -> io::Result<()> {
+        let procs = fs::OpenOptions::new()
             .write(true)
-            .open(self.path.join("cgroup.procs"))
+            .open(self.path.join("cgroup.procs"))?;
+        // SAFETY: the closure makes one write(2) call, which is safe between
+        // fork and exec. `cmd` owns `procs`, which is close-on-exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// At most `bytes` of memory, and no swap.
+    fn limit_memory(&self, bytes: u64) -> io::Result<()> {
+        write(&self.path.join("memory.max"), &bytes.to_string())?;
+        match write(&self.path.join("memory.swap.max"), "0") {
+            // No swap accounting: there is no swap to limit.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
     }
 
     /// SIGKILL every process in the group at once.
