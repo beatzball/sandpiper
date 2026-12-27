@@ -7,4 +7,5 @@
 
 pub mod addr;
 pub mod control;
+pub mod dns;
 pub mod host;
