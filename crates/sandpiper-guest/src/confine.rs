@@ -8,11 +8,11 @@
 //! Applied in the child between fork and exec. If any step fails the child
 //! never execs, so a guest kernel without seccomp fails closed.
 
-use std::fs::File;
 use std::io;
 
 use sandpiper_seccomp::{Filter, errno};
 
+use crate::cgroup::ExecCgroup;
 use crate::view::View;
 
 /// The uid and gid every workload runs as. Templates must not give this uid
@@ -85,9 +85,9 @@ pub fn workload_filter(no_net: bool) -> Vec<libc::sock_filter> {
 /// the child can fork; drop supplementary groups, then the gid, then the
 /// uid; enter the working directory in the view, as the workload; install
 /// the filter as the unprivileged uid.
-pub fn apply(view: &View, cgroup_procs: &File, filter: &[libc::sock_filter]) -> io::Result<()> {
+pub fn apply(view: &View, cgroup: &ExecCgroup, filter: &[libc::sock_filter]) -> io::Result<()> {
     view.enter()?;
-    crate::cgroup::join(cgroup_procs)?;
+    crate::cgroup::join(cgroup)?;
     // SAFETY: plain calls in the forked child; each result is checked.
     unsafe {
         if libc::setgroups(0, std::ptr::null()) != 0

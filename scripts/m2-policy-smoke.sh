@@ -135,6 +135,22 @@ while [ $i -lt 64 ]; do sleep 5 </dev/null >/dev/null 2>&1 & i=$((i + 1)); done
 echo "started $i"' '{"resources":{"pids":32}}' | grep -q "can't fork" && echo 1 || echo 0)"
 api DELETE "/v1/machines/$M" >/dev/null
 
+# The kernel holds pids.max on fork, not on a move into a cgroup, so the
+# guest agent holds it for the move (§4.2). Exec 1 leaves 8 tasks running in
+# a machine limited to 8: its own shell is gone when the last one starts.
+F=$(create '{"template":"base","policy":{"resources":{"pids":8}}}' | field '["id"]')
+check "pids: exec 1 leaves the machine full" "|0" "$(sh_in "$F" '
+i=0
+while [ $i -lt 6 ]; do sleep 10 </dev/null >/dev/null 2>&1 & i=$((i + 1)); done
+(while [ -e /proc/$$ ]; do :; done; sleep 10 & exec sleep 10) </dev/null >/dev/null 2>&1 &')"
+sleep 1
+out=$(api POST "/v1/machines/$F/exec" "$(exec_body 'cat /sys/fs/cgroup/sandpiper/workloads/pids.current')")
+check "  ...exec 2 is refused, not run as a ninth task" "|126" "$(echo "$out" | result)"
+check "  ...naming the pids limit" "1" "$(echo "$out" | errors | grep -c 'pids limit')"
+sleep 10
+check "  ...and an exec runs once that work has ended" "ok|0" "$(run_in "$F" '{"cmd":["echo","ok"]}')"
+api DELETE "/v1/machines/$F" >/dev/null
+
 # A machine that may write only /work.
 check "symlink to a denied path: exec 1 makes it" "works|0" "$(try "$W" 'ln -s /etc/sandpiper-template /work/l')"
 check "  ...exec 2 with /etc denied cannot read through it" "fails|0" \
