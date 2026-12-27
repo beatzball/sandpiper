@@ -8,6 +8,9 @@
 
 #[cfg(target_os = "linux")]
 mod jail;
+// Nothing serves yet, so only the tests use it.
+#[cfg(all(target_os = "linux", test))]
+mod upstream;
 
 use std::process::ExitCode;
 
