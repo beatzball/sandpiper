@@ -34,7 +34,7 @@ use sandpiper_proxy::rules::{Reason, Rules, check_sni};
 use crate::linux::log;
 use crate::upstream::{self, Judged, Refused};
 
-/// The most open connections of one machine.
+/// The most connections of one machine that are open, or have bytes to send.
 const MAX_CONNECTIONS: usize = 128;
 /// For the whole hello.
 const HELLO_TIME: Duration = Duration::from_secs(10);
@@ -688,14 +688,65 @@ async fn read_hello(
     }
 }
 
+/// One socket of a relayed connection.
+///
+/// The kernel keeps the bytes that the other end has not taken for many
+/// minutes after a socket is closed, and they still count against the proxy's
+/// memory. So the relay waits for them, and [`MAX_CONNECTIONS`] counts the
+/// connection until then. When this is dropped earlier, they are thrown away
+/// and the other end gets a reset.
+struct Relayed(TcpStream);
+
+impl Relayed {
+    /// Whether the other end has every byte, and the end of the stream.
+    fn is_sent(&self) -> bool {
+        // The first byte of `tcp_info` is the state of the connection.
+        let mut state = 0u8;
+        let mut len = size_of::<u8>() as libc::socklen_t;
+        // SAFETY: the kernel writes at most `len` bytes into `state`.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.0.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut state).cast(),
+                &mut len,
+            )
+        };
+        // The kernel's TCP_FIN_WAIT2, TCP_TIME_WAIT and TCP_CLOSE.
+        rc == 0 && matches!(state, 5..=7)
+    }
+
+    /// Ends the stream, and waits until all of it is sent.
+    async fn finish(&mut self) {
+        // An error means that the connection is gone, and its bytes too.
+        let _ = self.0.shutdown().await;
+        let mut pause = FIRST_PAUSE;
+        while !self.is_sent() {
+            sleep(pause).await;
+            pause = LAST_PAUSE.min(pause * 2);
+        }
+    }
+}
+
+impl Drop for Relayed {
+    fn drop(&mut self) {
+        if !self.is_sent() {
+            let _ = self.0.set_zero_linger();
+        }
+    }
+}
+
 /// Sends `start` upstream, then copies both ways until both ends are done,
-/// one fails, or no byte moves for `idle`.
-async fn relay(mut guest: TcpStream, mut upstream: TcpStream, start: Vec<u8>, idle: Duration) {
+/// one fails, or no byte moves for `idle`. Then gives the last bytes as long
+/// again to arrive.
+async fn relay(guest: TcpStream, upstream: TcpStream, start: Vec<u8>, idle: Duration) {
     // The two ends decide how to group their bytes. A delay here only adds up.
     let _ = guest.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
-    let (from_guest, to_guest) = guest.split();
-    let (from_upstream, to_upstream) = upstream.split();
+    let (mut guest, mut upstream) = (Relayed(guest), Relayed(upstream));
+    let (from_guest, to_guest) = guest.0.split();
+    let (from_upstream, to_upstream) = upstream.0.split();
     let moved = Cell::new(Instant::now());
     let both = async {
         tokio::try_join!(
@@ -712,6 +763,10 @@ async fn relay(mut guest: TcpStream, mut upstream: TcpStream, start: Vec<u8>, id
         _ = both => {}
         () = quiet => {}
     }
+    let _ = timeout(idle, async {
+        tokio::join!(guest.finish(), upstream.finish())
+    })
+    .await;
 }
 
 /// One direction. The end of the stream passes through as a half-close.
@@ -1226,6 +1281,62 @@ mod tests {
         let to_upstream = buffers(far.peer_addr().unwrap(), far.local_addr().unwrap());
         assert_eq!(to_upstream, doubled(upstream::UPSTREAM_BUFFERS));
         assert_eq!(buffers(guest.tcp.into(), from), small);
+    }
+
+    /// A connection that both ends have ended, while the far side has not read
+    /// `sent`. Most of that waits in the proxy's socket.
+    fn ended_but_not_read(
+        setup: &Setup,
+        guest: &Guest,
+        upstream: &Upstream,
+    ) -> (Vec<u8>, TcpStream) {
+        // Connections that this listener accepts have room for a few KiB.
+        let tiny = upstream::Buffers {
+            receive: 2048,
+            send: 2048,
+        };
+        upstream::limit_buffers(&upstream.0, &tiny).unwrap();
+        let sent = [hello_for(HOST), vec![7; 40_000]].concat();
+        let mut stream = guest.send(&sent);
+        stream.shutdown(Shutdown::Write).unwrap();
+        setup.record("m1", setup.decision().id, true);
+        let far = upstream.accept();
+        far.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        // Time for the proxy to see both ends.
+        thread::sleep(SOON);
+        (sent, far)
+    }
+
+    #[test]
+    fn an_ended_connection_counts_until_its_bytes_are_read() {
+        let (setup, guest, upstream) = Setup::with_machine(&[HOST], false);
+        let (sent, mut far) = ended_but_not_read(&setup, &guest, &upstream);
+        // These fill the machine, with the one that has ended.
+        let held: Vec<TcpStream> = (1..MAX_CONNECTIONS).map(|_| guest.connect()).collect();
+        assert_closed(guest.connect());
+        setup.assert_denied(Reason::TooManyConnections);
+
+        // A slow reader loses nothing, and then there is room again.
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).unwrap();
+        assert!(got == sent);
+        thread::sleep(2 * LAST_PAUSE);
+        let _one_more = guest.connect();
+        setup.assert_silent();
+        drop(held);
+    }
+
+    #[test]
+    fn a_removed_machine_leaves_no_bytes_behind() {
+        let (setup, guest, upstream) = Setup::with_machine(&[HOST], false);
+        let (_, mut far) = ended_but_not_read(&setup, &guest, &upstream);
+        setup.tell(ToProxy::Remove {
+            machine: "m1".into(),
+        });
+        assert!(matches!(setup.next(), ToHost::Removed { .. }));
+        let error = far.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[test]

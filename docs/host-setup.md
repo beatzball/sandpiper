@@ -268,7 +268,9 @@ record. A machine may make 1000 records at once, then 10 each second. Of
 those, 200 denials at once, then 1 each second. A machine that passes a
 limit is stopped. `GET /v1/machines/<id>` then shows state `failed` with the
 reason `policy violation: too many denied connections` or `policy violation:
-too many network records`. A machine may also hold 128 open connections.
+too many network records`. A machine may also hold 128 open connections. One
+that has ended counts until both ends have read its last bytes, for at most
+15 min.
 
 **Limits.**
 
