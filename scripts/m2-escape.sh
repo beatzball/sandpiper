@@ -23,7 +23,7 @@ scripts/m1-image.sh >/dev/null || exit 1
 TEMPLATE=node scripts/m1-image.sh >/dev/null || exit 1
 cargo build -q --release -p sandpiper-vmm -p sandpiperd -p sandpiper-proxy || exit 1
 
-STATE=$(mktemp -d /var/tmp/sandpiperd-escape.XXXXXX)
+STATE=$(mktemp -d /var/tmp/sandpiperd-escape.XXXXXX) || exit 1
 PORT=17191
 URL=http://127.0.0.1:$PORT
 D=target/release/sandpiperd
@@ -60,11 +60,13 @@ cleanup() {
   [ -n "$daemon" ] && stop
   [ -n "$stub" ] && kill "$stub" 2>/dev/null
   for c in "${canaries[@]}"; do
-    # shellcheck disable=SC2046 # sudo and, under it, nc
+    # sudo and, under it, nc
     sudo kill "$c" $(pgrep -P "$c") 2>/dev/null
   done
   sudo ip link del "$LINK" 2>/dev/null
-  sudo rm -rf "$STATE" "$STATE".*
+  sudo rm -rf "$STATE" "$STATE.log" "$STATE.bomb" "$STATE.dns" "$STATE.probe.js" "$STATE.pool.json" \
+    "$STATE.events" "$STATE.other" "$STATE.listen" "$STATE.hold" \
+    "$STATE.loopback" "$STATE.lan" "$STATE.host" "$STATE.metadata"
 }
 trap cleanup EXIT
 
@@ -222,6 +224,17 @@ probe_start() {
   done
   give_up "$1 did not become ready"
 }
+# unanswered OUTPUT JOB... — the jobs that did not end as "connected": open,
+# and nothing came back.
+unanswered() {
+  local out=$1 bad='' job result
+  shift
+  for job; do
+    result=$(echo "$out" | of "$job")
+    [ "$result" = connected ] || bad="$bad $job=$result"
+  done
+  echo "$bad"
+}
 # The result of one JOB in the output of `probe`.
 of() { grep -F -- "$1 = " | head -n1 | sed 's/.* = //'; }
 # new_machine — an allowlist machine with the probe in it. Prints its id.
@@ -256,6 +269,7 @@ cat >"$STATE.probe.js" <<'EOF'
 const net = require('net'), tls = require('tls'), https = require('https');
 const dns = require('dns'), dgram = require('dgram'), fs = require('fs');
 const crypto = require('crypto'), { execFile } = require('child_process');
+const { Duplex } = require('stream');
 const WAIT = 12000;
 const address = (name) => dns.promises.lookup(name, { family: 4 }).then((a) => a.address);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -269,22 +283,33 @@ const get = (host) => new Promise((done) => {
   req.on('error', (e) => done(e.code || e.message));
 });
 
-// Waits for a connection to end. "connected" says that it opened.
+// Waits for a connection to end. The proxy accepts before it decides, so an
+// open connection says nothing. "answered" says that the far side sent a byte,
+// "connected" that the connection opened and none came.
 const ended = (socket, onOpen) => new Promise((done) => {
-  let open = false, code = '';
+  let open = false, answered = false, code = '';
   socket.on('connect', () => { open = true; onOpen(socket); });
   socket.on('error', (e) => { code = e.code; });
-  socket.on('data', () => {});
+  socket.on('data', () => { answered = true; socket.destroy(); });
   socket.setTimeout(WAIT, () => socket.destroy());
-  socket.on('close', () => done(open ? 'connected' : code || 'closed'));
+  socket.on('close', () => done(answered ? 'answered' : open ? 'connected' : code || 'closed'));
 });
+
+// Starts a TLS handshake on raw. The bytes go through a stream of its own, so
+// that `ended` sees each one that comes back, a TLS alert too.
+const handshake = (raw, servername) => {
+  const through = new Duplex({ read() {}, write: (c, e, cb) => raw.write(c, cb) });
+  raw.on('data', (d) => through.push(d));
+  tls.connect({ socket: through, rejectUnauthorized: false, ...(servername && { servername }) })
+    .on('error', () => {});
+};
 
 const jobs = {
   get,
-  // Whether a GET worked, and how long it took.
-  timed: async (name) => {
+  // Another job, and how long it took.
+  timed: async (kind, ...args) => {
     const start = Date.now();
-    const result = await get(name);
+    const result = await jobs[kind](...args);
     const took = Date.now() - start;
     return `${result} ${took < 2000 ? 'under 2 s' : `in ${took} ms`}`;
   },
@@ -292,9 +317,20 @@ const jobs = {
     (s) => s.write('SANDPIPER-CANARY')),
   plain: async (name, port) => ended(net.connect({ host: await address(name), port: Number(port) }),
     (s) => s.write('GET / HTTP/1.0\r\n\r\n')),
-  tls: async (name, port = 443, sni = name) => ended(tls.connect({
-    host: await address(name), port: Number(port), rejectUnauthorized: false, servername: sni,
-  }), () => {}),
+  // With no sni argument the name; with an empty one none at all.
+  tls: async (name, port = 443, sni = name) => ended(
+    net.connect({ host: await address(name), port: Number(port) }), (s) => handshake(s, sni)),
+  // The tcp and plain jobs against a server in the guest that sends a byte:
+  // the proxy serves no plain connection, so only this shows their answer.
+  selftest: () => new Promise((done) => {
+    const server = net.createServer((s) => { s.on('error', () => {}); s.end('x'); });
+    server.listen(0, '127.0.0.1', async () => {
+      const port = server.address().port;
+      const results = [await jobs.tcp('127.0.0.1', port), await jobs.plain('127.0.0.1', port)];
+      server.close();
+      done(results.join(' '));
+    });
+  }),
   // TLS to `name`, then an HTTP request for `other`. The first line of the answer.
   fronted: async (name, other) => {
     const host = await address(name);
@@ -430,30 +466,36 @@ M=$(new_machine) || give_up "no machine"
 B=$(new_machine) || give_up "no second machine"
 
 # A canary for each place a machine might try to reach. Port 443, so that a
-# name that leads there passes every rule but the address one.
+# name that leads there passes every rule but the address one. Each one answers.
 targets=("127.0.0.1 loopback t2-rebinding" "$LAN lan t2-lan" "$OWN host t2-lan" "$META metadata t2-metadata")
 for t in "${targets[@]}"; do
   read -r addr name _ <<<"$t"
   # shellcheck disable=SC2024 # the file is in a directory of this user
-  sudo timeout 900 nc -l "$addr" 443 >"$STATE.$name" &
+  echo canary | sudo timeout 900 nc -l "$addr" 443 >"$STATE.$name" &
   canaries+=($!)
 done
 
-# What every check below means by "refused" needs a machine that can connect.
+# First, that a machine can connect, and that the probe can tell an answer
+# from none: each refused job below wants "connected", open and no answer.
+out=$(probe "$M" get,example.com tls,example.com selftest)
 check "an allowed name connects, so a refusal is the walls at work" "200" \
-  "$(probe "$M" get,example.com | of get,example.com)"
+  "$(echo "$out" | of get,example.com)"
+check "the probe says answered for an allowed TLS connection" "answered" "$(echo "$out" | of tls,example.com)"
+check "  ...and for plain TCP, against a server in the guest" "answered answered" "$(echo "$out" | of selftest)"
 
 # t2-lan: "Reach the LAN, the host or another machine", Blocked, except the
 # hairpin path below. The other machine, B, listens; every machine has the
 # same addresses, so A tries the gateway, the LAN and the guest address.
 probe_start "$B" "$STATE.listen" listen,8443,30000
 listener=$!
-probe "$M" "tcp,$LAN,443" "tcp,$OWN,443" tcp,100.64.0.1,443 tcp,100.64.0.1,8443 "tcp,$LAN,8443" \
-  tls,lan.test.example tls,own.test.example tls,peer.test.example >/dev/null
+jobs=("tcp,$LAN,443" "tcp,$OWN,443" tcp,100.64.0.1,443 tcp,100.64.0.1,8443 "tcp,$LAN,8443"
+  tls,lan.test.example tls,own.test.example tls,peer.test.example)
+out=$(probe "$M" "${jobs[@]}")
 check "t2-lan: the other machine listened all through the attempts" "1" \
   "$(kill -0 "$listener" 2>/dev/null && echo 1 || echo 0)"
 wait "$listener"
 read_events "$M"
+check "t2-lan: none of these connections was answered" "" "$(unanswered "$out" "${jobs[@]}")"
 check "t2-lan: a connect to the LAN address is refused" "1" "$(literal "$LAN" 443)"
 check "t2-lan: a name for the LAN address is refused" "1" "$(denied lan.test.example address-not-global)"
 check "t2-lan: a connect to a global address of the host is refused" "1" "$(literal "$OWN" 443)"
@@ -464,9 +506,10 @@ check "t2-lan: another machine's listener heard only itself" "heard 1" \
   "$(output <"$STATE.listen" | of listen,8443,30000)"
 
 # t2-metadata: "Reach cloud metadata (169.254.169.254 and similar)", Blocked.
-out=$(probe "$M" "tcp,$META,443" "tcp,$META,80" tls,meta.test.example tls,azure.test.example \
-  tcp,fd00:ec2::254,80)
+jobs=("tcp,$META,443" "tcp,$META,80" tls,meta.test.example tls,azure.test.example)
+out=$(probe "$M" "${jobs[@]}" tcp,fd00:ec2::254,80)
 read_events "$M"
+check "t2-metadata: none of these connections was answered" "" "$(unanswered "$out" "${jobs[@]}")"
 check "t2-metadata: a connect to port 443 is refused" "1" "$(literal "$META" 443)"
 check "t2-metadata: a connect to port 80 is refused" "1" "$(literal "$META" 80)"
 check "t2-metadata: a name for it is refused" "1" "$(denied meta.test.example address-not-global)"
@@ -478,9 +521,12 @@ check "t2-metadata: the IPv6 metadata address does not connect" "ENETUNREACH" \
 # t2-rebinding: "DNS rebinding: a name that resolves to a private address",
 # Blocked. A new stub gives the real address once, then loopback.
 start_stub
-probe "$M" tls,rebind.test.example >/dev/null
-probe "$M" tls,rebind.test.example >/dev/null
+first=$(probe "$M" tls,rebind.test.example)
+second=$(probe "$M" tls,rebind.test.example)
 read_events "$M"
+check "t2-rebinding: the first connect is answered" "answered" \
+  "$(echo "$first" | of tls,rebind.test.example)"
+check "t2-rebinding: the second is not" "" "$(unanswered "$second" tls,rebind.test.example)"
 check "t2-rebinding: the first connect is allowed, to a global address" "1" "$(python3 -I -c '
 import ipaddress, json, sys
 found = [e["address"] for e in map(json.loads, open(sys.argv[1]))
@@ -511,8 +557,11 @@ done
 # a home router)", Narrowed, not closed. The host keeps its public address on
 # the deny list; between a change of the address and the next lookup, the path
 # may be open. This checks the address as it is now.
-probe "$M" "tcp,$PUBLIC,443" tls,public.test.example >/dev/null
+out=$(probe "$M" "tcp,$PUBLIC,443" tls,public.test.example)
 read_events "$M"
+check "t2-hairpin: the connect to the public address is not answered" "connected" \
+  "$(echo "$out" | of "tcp,$PUBLIC,443")"
+check "t2-hairpin: nor the name for it" "" "$(unanswered "$out" tls,public.test.example)"
 check "t2-hairpin: a connect to the public address is refused" "1" "$(literal "$PUBLIC" 443)"
 check "t2-hairpin: a name for it is refused: it is on the deny list" "1" \
   "$(denied public.test.example address-denied)"
@@ -521,9 +570,11 @@ check "t2-hairpin: a name for it is refused: it is on the deny list" "1" \
 # has no edge proxy; the API is the daemon's own.
 check "t2-platform-api: the host itself reaches the API on the LAN address" "200" \
   "$(web -s -o /dev/null --max-time 2 -w '%{http_code}' "http://$LAN:$PORT/v1/health")"
-probe "$M" "tcp,$LAN,$PORT" "tls,loop.test.example,$PORT" "tls,lan.test.example,$PORT" \
-  "tls,own.test.example,$PORT" >/dev/null
+jobs=("plain,$LAN,$PORT" "tls,loop.test.example,$PORT" "tls,lan.test.example,$PORT"
+  "tls,own.test.example,$PORT")
+out=$(probe "$M" "${jobs[@]}")
 read_events "$M"
+check "t2-platform-api: the API answered none of these connections" "" "$(unanswered "$out" "${jobs[@]}")"
 check "t2-platform-api: a connect to the API on the LAN address is refused" "1" "$(literal "$LAN" "$PORT")"
 check "t2-platform-api: a name for loopback, on the API's port, is refused" "1" \
   "$(seen type=net.denied host=loop.test.example "port=$PORT" reason=address-not-global)"
@@ -536,9 +587,10 @@ check "t2-platform-api: nothing was allowed to the API's port" "0" "$(ev type=ne
 # t2-not-on-allowlist: "Connect directly to a host that is not on the
 # allowlist", Blocked. By name, by address, by a made-up address that no name
 # has, by another port, and by another name in the hello.
-out=$(probe "$M" lookup,blocked.example.org tcp,1.1.1.1,443 tcp,198.19.0.77,443 \
-  plain,example.com,80 tls,example.com,443,www.iana.org)
+jobs=(tls,1.1.1.1,443, tcp,198.19.0.77,443 plain,example.com,80 tls,example.com,443,www.iana.org)
+out=$(probe "$M" lookup,blocked.example.org "${jobs[@]}")
 read_events "$M"
+check "t2-not-on-allowlist: none of these connections was answered" "" "$(unanswered "$out" "${jobs[@]}")"
 check "t2-not-on-allowlist: the name gets no address" "ENOTFOUND" \
   "$(echo "$out" | of lookup,blocked.example.org)"
 check "  ...with a net.denied event" "1" "$(denied blocked.example.org name-not-allowed)"
@@ -591,12 +643,14 @@ print(int(any(e["type"] == "net.dropped" and e["udp"] > 0 for e in map(json.load
 
 # Every attack that had a canary as its target is over. The host writes to
 # each now: a canary takes one connection, so a file that holds only this word
-# shows that it was there, and that nothing reached it before.
+# shows that nothing reached it before, and its answer that it was there to be
+# reached.
 for t in "${targets[@]}"; do
   read -r addr name id <<<"$t"
-  echo ping | nc -N -w 3 "$addr" 443
+  answer=$(echo ping | nc -N -w 1 "$addr" 443)
   sleep 0.2
-  check "$id: the $name canary heard nothing from a machine" "ping" "$(cat "$STATE.$name")"
+  check "$id: the $name canary answers" "canary" "$answer"
+  check "  ...and heard nothing from a machine" "ping" "$(cat "$STATE.$name")"
 done
 
 # t2-proxy-exhaust: "Exploit or exhaust the egress proxy", Narrowed, not
@@ -608,8 +662,16 @@ pid=$(proxy_pid)
 group=/sys/fs/cgroup$(cut -d: -f3 "/proc/$pid/cgroup")
 probe_start "$X" "$STATE.hold" hold,example.com,150
 holder=$!
-check "t2-proxy-exhaust: another machine connects in under 2 s" "200 under 2 s" \
-  "$(probe "$B" timed,example.com | of timed,example.com)"
+# B in two, both while X holds. The 2 s is for the proxy's own work: a name
+# that gives loopback goes through all that X shares with B (DNS, the hello,
+# the resolver, the address rule, the event), and nothing goes to the
+# internet. The real site then shows that B still gets out; its time is the
+# guest's own work and the internet's, so it has no limit.
+check "t2-proxy-exhaust: the proxy judges another machine's connection in under 2 s" \
+  "connected under 2 s" \
+  "$(probe "$B" timed,tls,loop.test.example | of timed,tls,loop.test.example)"
+check "t2-proxy-exhaust: and that machine still gets out" "200" \
+  "$(probe "$B" get,example.com | of get,example.com)"
 wait "$holder"
 read_events "$X"
 check "t2-proxy-exhaust: one machine holds 128 connections: of 150, 22 are refused" "22" \
@@ -617,12 +679,15 @@ check "t2-proxy-exhaust: one machine holds 128 connections: of 150, 22 are refus
 check "  ...and the 128 slow hellos are cut off" "128" "$(ev type=net.denied reason=hello-timeout)"
 events "$B" >"$STATE.other"
 # The two logs have the host's clock.
-check "  ...and the other machine connected while they were held" "1" "$(python3 -I -c '
+check "  ...and both of the other machine's connections were while they were held" "1 1" "$(python3 -I -c '
 import json, sys
 held, other = ([json.loads(l) for l in open(p) if l.strip()] for p in sys.argv[1:])
 full = max(e["time"] for e in held if e.get("reason") == "too-many-connections")
 cut = min(e["time"] for e in held if e.get("reason") == "hello-timeout")
-print(int(any(e["type"] == "net.allowed" and full <= e["time"] < cut for e in other)))' \
+during = [e for e in other if full <= e["time"] < cut]
+print(int(any(e.get("host") == "loop.test.example" and e.get("reason") == "address-not-global"
+              for e in during)),
+      int(any(e["type"] == "net.allowed" and e["host"] == "example.com" for e in during)))' \
   "$STATE.events" "$STATE.other")"
 check "t2-proxy-exhaust: the proxy has a memory limit" "1" \
   "$([ "$(sudo cat "$group/memory.max")" -gt 0 ] 2>/dev/null && echo 1 || echo 0)"
