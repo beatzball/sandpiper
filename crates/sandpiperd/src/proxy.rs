@@ -772,9 +772,20 @@ fn end(channel: &Channel, process: Option<Process>) -> String {
     }
     let _ = process.child.kill();
     let status = process.child.wait();
-    // Its pipes are closed now, so these end, with its last lines logged.
+    // Drain both pipes together. A queued descriptor can keep either open
+    // until we return and release the last copy of the control channel.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while process.output.iter().any(|t| !t.is_finished()) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(10)));
+    }
     for output in process.output {
-        let _ = output.join();
+        if output.is_finished() {
+            let _ = output.join();
+        }
     }
     match status {
         Ok(status) => format!(" ({status})"),
@@ -1438,6 +1449,20 @@ mod tests {
         assert_eq!(wait(59), 30);
         assert_eq!(wait(60), 1);
         assert_eq!(wait(1), 2);
+    }
+
+    #[test]
+    fn held_output_cannot_delay_restart_forever() {
+        let (channel, _peer) = Channel::pair().unwrap();
+        let (reader, _held) = std::os::unix::net::UnixStream::pair().unwrap();
+        let process = Process {
+            child: Command::new("/bin/true").spawn().unwrap(),
+            cgroup: None,
+            output: [forward(reader), forward(io::empty())],
+        };
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || done.send(end(&channel, Some(process))).unwrap());
+        finished.recv_timeout(SOON).expect("held pipe blocked end");
     }
 
     #[test]
