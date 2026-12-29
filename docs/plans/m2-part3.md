@@ -52,11 +52,13 @@ What it means for this plan:
 2. **A constraint for an exact host covers the names under it too.** One that begins
    with a dot covers *only* the names under it: `.x.test` lets `a.x.test` and
    `b.a.x.test` pass and refuses `x.test` and `notx.test`, in OpenSSL 3.0 and 3.5, curl,
-   node and git with GnuTLS. So `*.x.com` becomes `.x.com`. A leaked key is then good
-   for the machine's intercepted hosts and the names under them, no more. To exclude
-   `.a.test` beside a permitted `a.test` could close the rest; that is not tested, and it
-   cannot be done when a rule for a name under `a.test` exists. The proxy itself signs only
-   names that a rule covers. RFC 5280 lets a client ignore the constraints of a CA that it
+   node and git with GnuTLS. So `*.x.com` becomes `.x.com`. **An excluded name wins over a
+   permitted one:** with `x.test` permitted and `c.x.test` excluded, the same clients accept
+   `x.test` and `a.x.test`, and refuse `c.x.test` and `d.c.x.test`. So the names that a machine
+   reaches through *opaque* rules are excluded. A leaked key is then good for the intercepted hosts
+   and for names under them that the machine cannot reach at all. The proxy itself signs only
+   names that a rule covers. A certificate knows no ports, so one name must not be intercepted on
+   one port and opaque on another (D29). RFC 5280 lets a client ignore the constraints of a CA that it
    trusts directly. Every client in the table honours them; for others the plan claims nothing.
 3. **The three variables of §4.4 are not enough:** git found no issuer with
    them. The CA appended to the image's own bundle worked for every client
@@ -97,7 +99,7 @@ other, the named tasks change.
 |---|---|---|---|---|
 | D27 | Interception needs more memory than the 64 MiB that each machine has in the proxy. Where does it come from? | **A.** 96 MiB for each machine. The proxy's ceiling on a host with 16 machines goes from 1152 to 1664 MiB. **B.** Keep 64 MiB, and allow 80 connections for each machine instead of 128 (about 51 MiB by the table below). | **A.** It is a ceiling, not memory that is taken: a normal machine uses a few MiB. With B a large parallel install meets the limit, and each refused connection counts towards the stop of the machine. Cost of A: on a small host, set `--max-machines` lower. | 11, 16 |
 | D28 | How does a preset say "git clone from any repository, but no push"? A rule has only a path *prefix*. | **A.** Presets are part of the platform. Inside, they may use patterns with `*` for one segment (`/*/*/git-upload-pack`), as the deny list of §8.9 does. Users name a preset; they cannot write a pattern. **B.** Add patterns to `NetRule`, for everyone. | **A.** §7.1 keeps the rule language small, so that "is A narrower than B?" stays simple. A user who needs one repository writes two normal rules: `GET` on `/org/repo.git/info/refs` and `POST` on `/org/repo.git/git-upload-pack`. | 3, 9 |
-| D29 | What if an opaque rule and an intercepted rule cover the same name and port? (`*.x.com`, and `GET` only on `api.x.com`) | **A.** The layer is refused, and the error names both rules. **B.** The more exact rule wins. | **A.** With "any rule allows", the opaque rule would let everything through and the `GET` limit would do nothing, without a word. With B a child layer could drop the exact rule and get more than its parent. | 1, 9 |
+| D29 | What if an opaque rule and an intercepted rule cover the same name? (`*.x.com`, and `GET` only on `api.x.com`) | **A.** The layer is refused, and the error names both rules. **B.** The more exact rule wins. | **A.** With "any rule allows", the opaque rule would let everything through and the `GET` limit would do nothing, without a word. With B a child layer could drop the exact rule and get more than its parent. A holds for the same name on *two ports*, too: the machine's CA is good for a name on every port, so a taken-over proxy could read the opaque one. Cost of A: such a machine must intercept that name on both ports, or on none. | 1, 9 |
 | D30 | D10 says that every decision is in the event log. An intercepted connection can carry thousands of requests, each with a decision. Is each one logged? | **A.** This changes D10 for intercepted rules: one `net.allowed` for each connection, with the first request's method and path, and one event for each refused request. **Later allowed requests on the same connection are not logged.** **B.** One event for each request, as D10 says, with a larger budget and log for such machines. | **A.** `npm install` sends thousands of requests on a few connections; with B its machine would pass the budget of D19 and be stopped, or fill its log. Cost of A: the log shows which hosts a machine used, but not every file that it read or every request that it sent. M3 logs each request that uses a secret. | 8, 10, 12, 13 |
 | D31 | Which certificate authorities does the proxy trust for the real servers? | **A.** The host's own bundle, read at each start of the proxy (`/etc/ssl/certs/ca-certificates.crt`, or `--upstream-ca FILE`). **B.** Mozilla's list, built into the binary. | **A.** The host's updates remove a bad authority without a new release of sandpiper, and a site can add its own. Cost: a host with an extra authority, such as a company's inspecting proxy, trusts it here too. | 6, 7 |
 | D32 | #79: 64 `net.allow` rules are too few for a CI runner (140 names). | **A.** 256 rules in one list, and at most 32 KiB of rules in all. **B.** Keep 64, and let the operator define named lists in the pool file. | **A.** One number and one check. B is a new thing to name, to narrow and to explain. The 32 KiB keep a machine's rules inside one 64 KiB message. | 1 |
@@ -123,8 +125,6 @@ other, the named tasks change.
 - `pathPrefix` looks at the path only, never at the query. So a `GET` rule on
   a repository also lets a push ask what is there; the push itself is a `POST`
   and is refused. In presets a pattern may fix the query (task 9).
-- A leaked CA key can also sign names *under* an exact intercepted host (spike, point 2). This
-  is a stated limit of §8.3: the constraint is as narrow as the tested clients allow with one rule for all cases.
 - Interception does not know what a server does inside. A server that takes the
   method or the host from another field, or gives its own meaning to a path, can do
   more than the rule says. The known fields are refused (below); the rest is a stated limit.
@@ -137,8 +137,8 @@ Every task may use this section. The names and numbers are fixed. All of
 part 2's shared facts still hold.
 
 **Words.** A rule is *intercepted* when it has `methods` or `pathPrefix`, or
-comes from a preset. Else it is *opaque*. A name and port are intercepted when an
-intercepted rule covers them; D29 makes sure that no opaque rule does too. The
+comes from a preset. Else it is *opaque*. A name is intercepted when an
+intercepted rule covers it; D29 makes sure that no opaque rule does too, on any port. The
 check is made on what the machine has in the end: inherited rules and its presets.
 **Interception is on** only when the machine's own `egress` is `allowlist` *and* it has an
 intercepted rule. A child with `egress: none` still inherits its parent's rules, but it has no
@@ -189,6 +189,9 @@ brackets:
   after it was decoded once (`bad-path`);
 - no rule covers host, port, method and path (`request-not-allowed`).
 
+**What goes out** may be a little longer than what came in, because the proxy adds `Content-Length` and
+`Connection`: at most 102 fields and 16 KiB + 256 bytes.
+
 **Encoded slashes.** npm asks for `/@scope%2fname`, so `%2F` cannot be refused.
 A server may read it as a slash or not. So a path is judged in **both
 readings**, as sent and fully decoded, and both must be covered. `//` is
@@ -207,14 +210,20 @@ this machine or not**, covers all but the query: then the record cannot say more
 | request | `403`, then the connection ends | those of "Request rules", and `head-timeout` |
 | server | `502`, or a broken answer once it has begun | `upstream-tls`, `bad-response` |
 
-Each one spends a record and a denial (D19), with these exceptions. The server's faults spend a
+**What a refusal costs is one function in the library, `Reason::cost()`, and the proxy and the host both use it:**
+a record and a denial (D19), with these exceptions. The server's faults (`upstream-tls`, `bad-response`) spend a
 record only, like `resolve-failed`. Two reasons come from a restart of the proxy, not from the
 guest, and must not stop a machine whose opaque traffic works. They spend nothing and are never allowed through:
-- **`no-ca`**: the key is lost. At most one event a minute, with a `count`.
+- **`no-ca`**: the key is lost. At most one event a minute.
 - **`stale-name`**: for 10 s after a restart (twice the 5 s that a DNS answer lives), a connection to a
   made-up address that the new process has not given out, or whose SNI is another name than the new
-  one behind that address. One event at the end of the 10 s, with a `count`. After that both are
-  `literal-address` and `sni-mismatch` again, at full cost.
+  one behind that address. In those 10 s the proxy reads the ClientHello **before** it judges the
+  port, because the address may now stand for a name with other ports. If the SNI is the name that the address
+  has now, the usual refusals hold, at full cost. One event at the end of the 10 s. After that all is
+  as before: `literal-address`, `port-not-allowed`, `sni-mismatch`.
+
+Both events are for the **machine**, not for a host: `{ reason, count }`, without `host` and `port`, because
+many names may be behind one count.
 
 **The host does not believe a free refusal.** It takes `no-ca` only for a machine that it marked `lost`
 itself, and at most once in 50 s by its own clock; `stale-name` only once for each restart. Any other
@@ -222,9 +231,10 @@ one is dropped before every queue and counts as a stray message, and 1000 of tho
 `net.allowed` gains `method?` and `path?`.
 
 **The CA.** P-256, one for each machine with interception on. Critical name constraints: each
-intercepted host permitted once (for `*.x.com`: `.x.com`), `0.0.0.0/0` and `::/0` excluded; path
+intercepted host permitted once (for `*.x.com`: `.x.com`); excluded are `0.0.0.0/0`, `::/0`, and each
+opaque host of the machine that lies in a permitted name (spike, point 2); path
 length 0; dated back 24 h, and valid until the machine's `maxMs` and one more day. The host
-chooses all of that. In `Add` it sends hosts and dates; the proxy makes the key, signs, and answers
+chooses all of that. In `Add` it sends rules, presets and dates, from which both sides take the same hosts; the proxy makes the key, signs, and answers
 with the public key (65 bytes) and the signature. **Both sides build the same bytes with one small DER
 writer in the library.** The host puts the certificate together, checks the signature over
 its own bytes, and gives it to the guest agent before the wall check. So the root process parses no
@@ -261,16 +271,17 @@ same commit.**
 | connections, opaque or intercepted | 128 | — | `serve.rs` |
 | … kernel buffers and copy buffers | guest 16 / 16 KiB, upstream 128 / 48 KiB given (Linux doubles them); 2 × 16 KiB copy | 58 MiB | measured, part 2 |
 | … TLS state, both legs, send buffer 16 KiB each | 1 pair each | 128 × 49 KiB = 6.1 MiB | spike |
-| … HTTP heads, as read and as written | request 2 × 16 KiB, answer 2 × 16 KiB; parsed parts point into them | 128 × 64 KiB = 8 MiB | estimate |
+| … HTTP heads, as read and as written | request 2 × 16 KiB, answer 2 × 16 KiB, and 256 bytes more for each one that is written; parsed parts point into them | 128 × 64 KiB = 8 MiB | estimate |
 | … the server's certificates, which rustls keeps while the connection lives | 16 KiB for a whole chain; a longer one is `upstream-tls`. No session cache | 128 × 16 KiB = 2 MiB | estimate |
 | leaf certificates | 64, the oldest goes | under 1 MiB | estimate |
 | made-up names | 4096 | 2.5 MiB | estimate |
 | rules and presets | 256 rules, 32 KiB in all; 16 presets | under 0.5 MiB | estimate |
 | **sum, bodies and heads** | | **about 78 MiB** of 96 (D27) | |
 | **sum, while connecting (#73)** | 2 upstream sockets, both may get bytes; nothing is sent yet, no copy buffers | guest 32 KiB and 2 × 256 KiB received: 68 MiB, **in place of the 58**; TLS with the guest 3 MiB, request heads 4 MiB, the last three lines 4 MiB: **about 79 MiB** | estimate |
+| **sum, TLS with the server** | rustls holds up to 64 KiB of the server's certificates before our check of 16 KiB can refuse them | one upstream socket, received 256 KiB, and the guest's 32: 36 MiB; TLS 6, certificates 8, request heads 4, the last three lines 4: about 58 MiB | estimate |
 
 The 58 MiB hold 52 MiB of socket buffers, 4 MiB of copy buffers, and 2 MiB of the rest. A
-connection is in one of the two sums, never in both. With D27 B: 80 / 128 × 75 + 4 = about 51 MiB.
+connection is in one of the three sums at a time. With D27 B: 80 / 128 × 75 + 4 = about 51 MiB.
 
 **In the proxy, for the host, with `--max-machines` N:**
 
@@ -372,7 +383,7 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 2. `methods: []` is an error: "leave it out for any method, or give at least one".
 3. `NetRule::intercepted()`: `methods` or `path_prefix` is there. `covers`: an intercepted parent covers only an intercepted child. An opaque parent covers both.
 4. `net.allow` takes 256 entries; the other lists keep 64. The rules of one list take at most 32 KiB, counted as their normalised JSON text with the ports filled in.
-5. D29: `pub fn overlap(rules: &[NetRule]) -> Option<(usize, usize)>`: an opaque and an intercepted rule with the same port whose hosts share a name (equal, or one under the other's `*.`). `parse` refuses such a layer and names both rules. `resolve` checks the result again, with what was inherited.
+5. D29: `pub fn overlap(rules: &[NetRule]) -> Option<(usize, usize)>`: an opaque and an intercepted rule, on any ports, whose hosts share a name (equal, or one under the other's `*.`). Also refused: an intercepted host under an exact opaque host that itself lies under an intercepted one (`a.test` and `x.c.a.test` intercepted, `c.a.test` opaque), because the CA cannot leave `c.a.test` out and keep `x.c.a.test`. `parse` refuses such a layer and names both rules. `resolve` checks the result again, with what was inherited.
 6. `pub fn path_under(path, prefix) -> bool`, by whole segments (D9), public, so that the proxy uses the same rule and not a copy.
 7. `control::Rule` gains `methods?` and `pathPrefix?`, left out when not set. Nothing fills them yet. Tasks 3 and 6 both build on this type.
 8. Tests first: each point with one case that passes and one that fails; a parent `pathPrefix: "/"` refuses a child with the same host and no fields, by a test of its own; the randomized test of `narrow.rs` gains "if a child is accepted, then nothing is allowed by the child and not by the parent", with an independent small matcher in the test, whose cases are requests (host, port, method, path) **and opaque connections** (host, port); 256 rules pass and 257 fail; 32 KiB and one byte more.
@@ -391,8 +402,8 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 2. `Request { method, target, fields, body: Body }`; `Body` is `None`, `Length(u64)`, `Chunked`, and for a response also `UntilClose`. A response to `HEAD`, and a 1xx, 204 or 304, has no body, whatever its fields say. `101` is bad.
 3. `write_request` and `write_response` write a head from the parsed parts: method, target in origin form, one `Host`, the fields in their order without `Connection`, the fields that it names, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer` and `Upgrade`. A message with a body gets exactly one framing field. One without a body: a request of `POST`, `PUT` or `PATCH` gets `Content-Length: 0`; a 1xx and a 204 get none; an answer to `HEAD` and a 304 keep the length that the server gave. Both take `close: bool`; when it is true they write `Connection: close`. The caller sets it on both legs when either side said `close`. A response that is `UntilClose` gets no framing field and always `Connection: close`, and its end is a clean end of TLS and of the connection.
 4. `Chunks`: a small state machine that reads chunked bytes and gives the ranges of data. Strict: hex size of at most 16 digits, no extension, CRLF only, trailers dropped, at most 1 KiB of them. The writer frames the data again. The last chunk is written only when the last one was read.
-5. Tests first: a table of request smuggling cases (both framing fields; two `Content-Length`; `chunked` with another coding, in odd case, in two fields; `\n` alone; a space before `:`; a folded line; a NUL; an absolute target; `HTTP/1.0`; `PRI * HTTP/2.0`; `Connection: content-length`); a good head cut at every length is not complete, and the same head in pieces of one byte costs one look at each byte (count them); 16 KiB and one byte more; 100 and 101 fields; two requests in one buffer; `HEAD` with a length of 5; `100`, then `200`; `204` with a length.
-6. Fuzz targets: no panic; the split into pieces never changes the result; what `write` gives, parsed again, equals `outgoing(head, close)`, a small function in the test that says what must go out: method, target in origin form, one `Host`, the fields that stay, the body kind (an empty `POST` has become `Length(0)`; `UntilClose` stays so), and the given `close`; no CR, LF or NUL in any part. Whether a connection goes on after a message is a test of its own.
+5. Tests first: a table of request smuggling cases (both framing fields; two `Content-Length`; `chunked` with another coding, in odd case, in two fields; `\n` alone; a space before `:`; a folded line; a NUL; an absolute target; `HTTP/1.0`; `PRI * HTTP/2.0`; `Connection: content-length`); a good head cut at every length is not complete, and the same head in pieces of one byte costs one look at each byte (count them); 16 KiB and one byte more; 100 and 101 fields; an empty `POST` with exactly 100 fields, and one with a head of exactly 16 KiB, each written with `close`, and read again; two requests in one buffer; `HEAD` with a length of 5; `100`, then `200`; `204` with a length.
+6. Fuzz targets: no panic; the split into pieces never changes the result; what `write` gives, parsed again, equals `outgoing(head, close)`, a small function in the test that says what must go out: method, target in origin form, one `Host`, the fields that stay, the body kind (an empty `POST` has become `Length(0)`; `UntilClose` stays so), and the given `close` (always true for `UntilClose`), read with the larger bounds of "What goes out"; no CR, LF or NUL in any part. Whether a connection goes on after a message is a test of its own.
 
 **Check:** `cargo test -p sandpiper-proxy http` → all pass. On the dev VM each fuzz target for 600 s → no crash.
 **Commit:** `sandpiper-proxy: strict HTTP/1.1 heads, with fuzz targets (§7.3)`
@@ -411,7 +422,7 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 5. Tests first: a table with at least 40 rows of rule, request and answer, among them `/v1/messages`, `/v1/messagesX`, `/v1/messages/`, `/v1//messages`, `/v1/%6dessages`, `/v1/x/../messages`, `/v1/x/%2e%2e/admin`, `/v1%2fadmin`, `/v1/%252e%252e/x`, `/v1/%25252e%25252e/admin`, `/v1/..;x/admin`, `/v1/x%3b/y`, `/v1/messages?x=/../`, `/@scope%2fname` under `/`; `HEAD` where only `GET` is allowed (refused); the authority with the port, without, in upper case (allowed), with a dot at the end (refused), each on 443 and on 8443; each `override-field`.
 6. A test against an *origin*, not a copy of our matcher: a small path resolver as servers have it (decodes up to three times, drops `;` and what follows in a segment, joins `//`, resolves dots), written in the test. For 100,000 seeded paths and rules: if we allow a path under `/v1`, every result of that resolver is under `/v1`. The fuzz target asserts the same.
 
-**Check:** `cargo test -p sandpiper-proxy` → all pass; `cargo +nightly fuzz run request_path -- -max_total_time=600` on the dev VM → no crash. Judge only the reading as sent: the table and the seeded test fail.
+**Check:** `cargo test -p sandpiper-proxy` → all pass; `cargo +nightly fuzz run request_path -- -max_total_time=600` on the dev VM → no crash. Two walls, each taken out alone. Judge only the reading as sent: the rows for a pattern with one `*` and `/a%2fb` fail (the prefix rows need not). Take out the refusal of dot segments and `;`: the seeded test fails.
 **Commit:** `sandpiper-proxy: match method and path in every reading (§7.3)`
 
 ### Task 4 — The machine's CA
@@ -422,12 +433,12 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 
 **Do:**
 1. Add the dependencies of "Global constraints". In the report: each new crate with its licence, the count, and the build time before and after.
-2. `der.rs`, in the library, no dependency and no parser: `ca_body(serial, hosts, not_before, not_after, public_key) -> Vec<u8>` (the part that is signed) and `ca_certificate(body, signature) -> Vec<u8>`, with the extensions as in "The CA". The serial comes from the machine's ID. Hosts are taken once each, in order, so both sides get the same bytes; `*.x.com` gives `.x.com`.
+2. `der.rs`, in the library, no dependency and no parser: `ca_body(serial, permitted, excluded, not_before, not_after, public_key) -> Vec<u8>` (the part that is signed) and `ca_certificate(body, signature) -> Vec<u8>`, with the extensions as in "The CA". The serial comes from the machine's ID. Hosts are taken once each, in order, so both sides get the same bytes; `*.x.com` gives `.x.com`. `scope(rules, presets) -> (permitted, excluded)` is in the library too, and both sides call it.
 3. `MachineCa::new(…)` makes the key and the signature. The key has no `Debug`, no `Clone` and no way out of the type. `leaf(&self, name) -> Arc<CertifiedKey>`: only for a name that a host of the CA covers by *our* rule (`host_under`), else an error: X.509 would allow more (spike, point 2), we do not. One leaf key for each machine; the certificate as the spike says (point 4). Keeps 64 leaves; the one that was not used for the longest time goes.
-4. `server_config(&self, name)`: TLS 1.2 and 1.3, ALPN `http/1.1` only, no client certificates, no tickets, no early data, send buffer 16 KiB.
+4. `server_config(&self, name)`: TLS 1.2 and 1.3, ALPN `http/1.1` only, no client certificates, no tickets, no session storage (`NoServerSessionStorage`: rustls keeps 256 sessions otherwise), no early data, send buffer 16 KiB.
 5. Tests first: rustls' own client accepts an exact host and a name under `*.`; it refuses, with leaves that the test signs with the same key past `leaf`, another name, a sibling (`notexample.test`), an IPv4 and an IPv6 address, and an expired one. `leaf` refuses `x.a.test` for the rule `a.test`, and `x.com` for `*.x.com`. The 65th leaf. A signature over a body with one host more, or without the excluded addresses, does not verify over the host's own body. The certificate for the longest 32 KiB of rules stays under 64 KiB. OpenSSL reads the certificate, and says what `der.rs` meant.
 
-**Check:** `cargo test -p sandpiper-proxy ca` → all pass. Take the excluded addresses out: the IP test fails. On the dev VM, `openssl x509 -text` shows critical constraints with both parts, and the clients of the spike's table give the same table, with two rows more for a CA of the rule `*.example.test`: `x.example.test` is accepted, `example.test` is refused.
+**Check:** `cargo test -p sandpiper-proxy ca` → all pass. Take the excluded addresses out: the IP test fails. On the dev VM, `openssl x509 -text` shows critical constraints with both parts, and the clients of the spike's table give the same table, with two rows more for a CA of the rule `*.example.test`: `x.example.test` is accepted, `example.test` is refused; and two for `a.test` intercepted beside `c.a.test` opaque: `a.test` is accepted, `c.a.test` is refused.
 **Commit:** `sandpiper-proxy: a name-constrained CA for each machine (§8.3)`
 
 ### Task 5 — Guest: install the CA
@@ -474,7 +485,7 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 2. Each address is judged with the **live** deny list right before its connect. A denied one is skipped; if none is left: `address-denied`.
 3. `Decision.address` stays the first judged address (§7.3 says so). A log line names the address that answered when it is another one.
 4. `tls(stream, name, &roots) -> Result<TlsStream, Failed>`: SNI is the name, ALPN `http/1.1`, TLS 1.2 or later, 10 s in all, send buffer 16 KiB. No option anywhere turns the check off; the tests give their own roots. The verifier is rustls' own, with one check before it: the whole chain is at most 16 KiB. No session cache.
-5. Tests first: a silent first address costs under 1 s; two silent ones and a good third one connect in under 6 s; a deny list that comes between the decision and the connect stops it (#67); at most 2 sockets open at a time; a server with another name, an expired certificate, an unknown issuer and a self-signed one are each refused; a chain of 16 KiB passes and a longer one is refused; a server that says nothing ends after 10 s.
+5. Tests first: a silent first address costs under 1 s; two silent ones and a good third one connect in under 6 s; a deny list that comes between the decision and the connect stops it (#67); at most 2 sockets open at a time; a server with another name, an expired certificate, an unknown issuer and a self-signed one are each refused; a chain of 16 KiB passes, and one of 17 KiB and one of 60 KiB are refused; a server that says nothing ends after 10 s.
 
 **Check:** `cargo test -p sandpiper-proxy upstream` on Linux → all pass. Take out the second judging: its test fails.
 **Commit:** `sandpiper-proxy: try the next address early, and verify upstream TLS`
@@ -493,7 +504,7 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 5. A refused request: the event, then `403` with one line of text and `connection: close`; the rest of the body is not read. The table "Refusals" says what the guest sees at each stage.
 6. The end of a connection, the counting of its last bytes, the idle limit and a machine's `Remove` work as for an opaque one (`Relayed`). Every task of a connection ends with its machine.
 7. No log line and no event holds a query, a field value or a body. The path is cut and escaped.
-8. Tests first, with a real TLS client and server in the test: `GET` allowed and `POST` refused on the same connection, and the server saw only the `GET`; another `Host` behind an allowed SNI; two requests in one packet, the second one refused; a body over 1 MiB each way, with a length and chunked; an answer until close; `HEAD`; `304`; a client that does not trust the CA (`tls-failed`, one record, one denial); `no-ca`: 1000 tries give one event with a count, spend nothing, make no key, and opaque traffic goes on; after `Add` with `replay`: a connection to an address that an old process gave for a name under `*.`, and one whose address now stands for another name, are both refused as `stale-name` and spend nothing, after 10 s they cost a denial again, and a new lookup works at once; the server's answer breaks in its body (the client sees an incomplete one); a chunked upload that turns bad in the middle (the server never sees its last chunk, nor another request); `100`, then `200`; `close` from the server with a request already waiting; a server with a wrong certificate gets no byte of the request; a head in pieces of one byte, from the guest and from the server; nothing goes to the resolver before a request passed; another machine is served while one sends slow heads and one makes handshakes without an end. The root test of task 6 gains a real handshake through a real redirect.
+8. Tests first, with a real TLS client and server in the test: `GET` allowed and `POST` refused on the same connection, and the server saw only the `GET`; another `Host` behind an allowed SNI; two requests in one packet, the second one refused; a body over 1 MiB each way, with a length and chunked; an answer until close; `HEAD`; `304`; a client that does not trust the CA (`tls-failed`, one record, one denial); `no-ca`: 1000 tries give one event with a count, spend nothing, make no key, and opaque traffic goes on; after `Add` with `replay`: a connection to an address that an old process gave for a name under `*.`, and one whose address now stands for another name (once with the same port, once with a port that the new name does not have), are all refused as `stale-name` and spend nothing, after 10 s they cost a denial again, a wrong port for the *right* name costs one at once, and a new lookup works at once; the server's answer breaks in its body (the client sees an incomplete one); a chunked upload that turns bad in the middle (the server never sees its last chunk, nor another request); `100`, then `200`; `close` from the server with a request already waiting; a server with a wrong certificate gets no byte of the request; a head in pieces of one byte, from the guest and from the server; nothing goes to the resolver before a request passed; another machine is served while one sends slow heads and one makes handshakes without an end. The root test of task 6 gains a real handshake through a real redirect.
 
 **Check:** `cargo test -p sandpiper-proxy` on Linux and the `root_*` tests → all pass. In the report, for each wall (authority, method, path, upstream check, `no-ca`): taken out, the test that fails.
 **Commit:** `sandpiper-proxy: intercept TLS and check each request (§7.3)`
@@ -530,7 +541,7 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 1. Take the 501 away, for rules and presets. Rules go to the proxy as `Rule`s, presets by name ("Messages").
 2. Create: namespace, `Add` with the dates of a CA if interception is on ("Shared facts": `egress` counts, not only the rules), boot, check of the signature, `InstallCa`, wall check, `Activate`, `Activated`, `running`. Any failure destroys the machine and gives today's kind of error. `expires` is the machine's `maxMs` and one day.
 3. After a restart of the proxy each machine is added with `replay`, and one with a CA with `ca: "lost"`. `GET /v1/machines/:id` shows `"interception": "none" | "on" | "lost"`, and the log gets one `net.degraded` event with the reason.
-4. `net.refused`, and the new fields of `net.allowed`. The host's own doubled budget counts refusals as denials. The free ones pass only under the host's own rule in "Refusals", checked **before** the recorder's queue. The 64 MiB of the log hold for them, too.
+4. `net.refused`, and the new fields of `net.allowed`. The host's own doubled budget uses `Reason::cost()`: a certificate fault of a server, 500 times within the record budget, stops no machine. The free ones pass only under the host's own rule in "Refusals", checked **before** the recorder's queue. The 64 MiB of the log hold for them, too.
 5. The flag `--upstream-ca FILE` and its default. A missing file stops the start only when the pool allows egress.
 6. `machine.created` also holds the net rules and presets of each layer (`netLayers`: pool, template, machine), for task 12.
 7. The host cuts `method` and `path` to fresh short copies before the queues of the recorder and the wall check, and computes the memory of all queues again in `proxy.rs`, from `size_of` of the real messages, their longest strings, and 2 × N waiting `Add`s with the largest rules. The number goes into "Limits".
@@ -551,16 +562,16 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 3. `alloc_slot` counts creates in progress against `--max-machines`; slots in quarantine keep their factor of 2 (#75).
 4. Measure with the **real proxy in its real cgroup**, a hostile guest and a hostile server, each phase alone, with as many connections as `MAX_CONNECTIONS` says:
    (a) handshakes with the guest, held open (the bucket lets all of them in after about 4 s);
-   (b) the race of two addresses: both sockets connect together and both servers send at once; the peak, and that the loser's memory is gone afterwards;
-   (c) handshakes with the server, held after a chain of 16 KiB;
+   (b) two addresses that both stay *pending* (no answer to the SYN), held; then both answer at one signal and send at once. The state with two connected sockets lasts only for a moment, so it cannot be held: report the peak that was reached and that the loser's memory is gone afterwards. For the 79 MiB, a `wall-tests` build may pause right before the loser is closed; report that number separately, as the upper limit, not as what the normal build does;
+   (c) handshakes with the server, held after a chain of 60 KiB, before our check can refuse it;
    (d) full heads in both directions, after a chain of 16 KiB;
    (e) blocked bodies both ways, after a chain of 16 KiB, with unread bytes on both sides;
    (f) half opaque; (g) ended connections with unsent bytes.
    Then the worst phase with 16 machines at once.
-   `ss` shows sockets and their queues, but not what the proxy has read. So a build with the `wall-tests` feature logs how many connections are in each phase (never in a normal build), and the test's own client and server hold each step until all have reached it. A run that did not get there proves nothing. Take the numbers of the normal build, too, and compare.
+   `ss` shows sockets and their queues, but not what the proxy has read. So a build with the `wall-tests` feature logs how many connections are in each phase (never in a normal build), and the test's own client and server hold each step that can be held until all have reached it. Except for (b), a run that did not get there proves nothing. Take the numbers of the normal build, too, and compare.
    The 16 machines need a host whose `tcp_mem` does not stop them first (about 6 did on 8 GiB): raise it for the run, put it back, and say so. Report the peak for each machine and for the host, and `oom_kill`. Then end one of the 16, and show that a new machine can be made and connects. Every *estimate* in the table becomes a measured number.
 5. If a machine passes 90 % of its share, or the 16 pass 90 % of the limit: stop, and tell the coordinator before anything else.
-6. Time: how long a well-behaved machine's `GET` takes while one other machine does all it can (handshakes, slow heads, 128 connections), and while 16 do; from the first second, when all buckets are full. Under 2 s, 95 of 100 times.
+6. Time: how long a well-behaved machine's `GET` takes while one other machine does all it can (handshakes, slow heads, all its connections), and while 15 do (with it, that is the default of 16); from the first second, when all buckets are full. Under 2 s, 95 of 100 times.
 
 **Check:** `cargo test -p sandpiperd limits` → passes; set `MAX_CONNECTIONS` to 200: it fails. The load script on the dev VM, under the lock → the numbers of step 4, `oom_kill 0`.
 **Commit:** `sandpiperd: one check of all proxy limits, and memory for interception`
@@ -573,11 +584,12 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 
 **Do:**
 1. `GET /v1/machines/:id/net/blocked`: from the machine's `net.denied` and `net.refused` events, also after its end while the log is kept. SQLite does the grouping (kind, host, port, method, path, reason, `complete`, `detail`), up to the last event at the time of the call, on a read-only connection of its own: counts are exact, also for a name that comes late and often. The budgets of D19 and the 64 MiB of the log bound the work. Gives `count`, `first`, `last` and `layer`; the 200 largest groups, equal counts in order of `first`, with `more: true` when some are left out.
-2. `layer` is the highest layer whose rules do not cover the refusal, worked out from `netLayers`. It is `null` when that is not certain: the path is not `complete`, there is a `detail`, the reason is not about rules, or the creation event is gone. A wrong layer is worse than none.
-3. `suggest`: for `name-not-allowed`, `{ "host", "port"? }`; for `request-not-allowed` without a `detail` and with a complete path that a rule can hold (`parse` accepts it), the rule with that method and path, and the note that it also allows what is under that path; else none. Each suggestion is tried out: put it into the machine's layer, and resolve against the template and the pool with the real code. Layers that do not cover it are listed: `"notAllowedBy": ["template", "pool"]`. If it would break D29, there is no suggestion. A suggestion never has a `*`.
+2. `layer` is the highest layer whose rules do not cover the refusal, worked out from `netLayers`. For a DNS name it asks each layer's hosts, on any port. It is `null` when that is not certain: a *request* whose path is not `complete`, a `detail`, a reason that is not about rules, or a creation event that is gone. A wrong layer is worse than none.
+3. `suggest`: for `name-not-allowed`, `{ "host", "port"? }`; for `request-not-allowed` without a `detail` and with a complete path that a rule can hold (`parse` accepts it), the rule with that method and path, and the note that it also allows what is under that path; else none. Each suggestion is tried out as text: put it into the machine's layer, `parse` the whole layer (a DNS name like `_x.example.com` or a method outside the seven of `NetRule` gives no suggestion), and resolve against the template and the pool with the real code. Layers that do not cover it are listed: `"notAllowedBy": ["template", "pool"]`. If it would break D29, there is no suggestion. A suggestion never has a `*`.
 4. The binary `sandpiper` with one command, `sandpiper net blocked <machine>`, that reads `SANDPIPER_URL` and `SANDPIPER_TOKEN` and prints a table. A small HTTP client on `std` is enough: the host agent speaks plain HTTP on loopback. An `https` URL gives a clear error. The token never goes into an error text or an argument.
 5. The host and path are escaped in the API already. The command has its own escape for a table cell: every control character, tab and newline too (`sanitize` lets those two pass), and U+2028 and U+2029.
-6. Tests: each layer as the one that denies; a pool and a template with the `github` preset and a plain rule, and a machine with the plain rule only: a refused discovery has no layer, with either query; a complete path and a longer one that was cut to the same text are two groups; a suggestion that the pool covers and the template does not; one that would overlap an opaque rule; the command's real output for a host name with escape characters, a tab and a newline; 5000 different names and then one name 300 times (it comes first, with the right `first` and `last`); two refusals that differ only in the query; a path over 256 bytes (no suggestion, no layer); a machine that is gone.
+6. `no-ca` and `stale-name` are not in the groups. They come in a list of their own, `restarts`: reason, the sum of the counts, `first` and `last` (times of the events, not of the tries).
+7. Tests: each layer as the one that denies, for a DNS name and for a request; a DNS name and a method that no rule can hold; two `no-ca` events with counts 3 and 5 give 8; a pool and a template with the `github` preset and a plain rule, and a machine with the plain rule only: a refused discovery has no layer, with either query; a complete path and a longer one that was cut to the same text are two groups; a suggestion that the pool covers and the template does not; one that would overlap an opaque rule; the command's real output for a host name with escape characters, a tab and a newline; 5000 different names and then one name 300 times (it comes first, with the right `first` and `last`); two refusals that differ only in the query; a path over 256 bytes (no suggestion, no layer); a machine that is gone.
 
 **Check:** `cargo test -p sandpiperd blocked && cargo test -p sandpiper` → all pass. On the dev VM a machine with three kinds of denial shows three groups.
 **Commit:** `sandpiperd: list what a machine was refused, and the rule that would allow it (§7.3)`
@@ -600,7 +612,7 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 **Depends on:** 13, 16
 
 **Do:**
-1. `DESIGN.md`: §4.4, the real list of variables and the appended bundle; §7, `presets` in the interface and the 256 rules; §7.1, the rows for presets, intercepted rules and D29; §7.3, no more "until M2 part 3", the request rules and the four readings, D30, D31; §8.3, the excluded IP addresses, what a leaked key can sign (spike, point 2: the names under an exact host), and that the host writes the certificate; §9 or §7.3, D30 as a change of D10; §13 and §14 question 3 where they are now settled.
+1. `DESIGN.md`: §4.4, the real list of variables and the appended bundle; §7, `presets` in the interface and the 256 rules; §7.1, the rows for presets, intercepted rules and D29; §7.3, no more "until M2 part 3", the request rules and the four readings, D30, D31; §8.3, the excluded IP addresses, what a leaked key can sign (spike, point 2), the excluded opaque hosts, and that the host writes the certificate; §9 or §7.3, D30 as a change of D10; §13 and §14 question 3 where they are now settled.
 2. `docs/threats.md`: domain fronting (on intercepted rules **Blocked** by host name, with the stated limit on what a server does inside; on opaque ones **Narrowed**), a stolen CA key, a taken-over proxy (it now holds CA keys and sees plain text), a server with a wrong certificate, request smuggling, exhausting the proxy (the new numbers). Each row names its check of task 16. A row that no check can show (a taken-over proxy, a stolen key) says "by design, not tested" for the part that is not.
 3. `docs/host-setup.md`: a rule with `methods`, a preset, `--upstream-ca`, the memory ceiling for some values of `--max-machines`, what a pinned client sees, what a restart of the proxy does to machines, keys in machines before M3 (D33), `sandpiper net blocked`.
 4. The items of #72 that touch a sentence you change.
@@ -640,11 +652,12 @@ stays until task 10, and task 9 extends it to a selected preset, so no half-buil
 
 **Do:** each an attack that a hostile guest or a hostile server would try, with the controlled server of task 15:
 1. `t2-fronting-intercepted`; `t2-smuggling` (every row of task 2's table, sent raw from the guest; the server sees at most one request, and none of the hidden ones); `t2-path-tricks` (task 3's table, raw).
-2. `t8-ca-scope`: the constraints of **the certificate that the guest got** are critical and have both parts, for exactly the machine's hosts. No file, process or event that the guest can read holds a private key. A test CA with those same constraints signs a leaf for another name, for the name above a `*.` and for an IP address, and each client of the `tools` image refuses it.
+2. `t8-ca-scope`: the constraints of **the certificate that the guest got** are critical and have both parts, for exactly the machine's hosts. No file, process or event that the guest can read holds a private key. A test CA with those same constraints signs a leaf for another name, for the name above a `*.`, for an opaque host of the machine under an intercepted one, and for an IP address, and each client of the `tools` image refuses it.
 3. `t2-proxy-exhaust-tls`: one machine with as many intercepted connections as `MAX_CONNECTIONS` allows, slow heads, blocked bodies and handshakes without an end. Another machine still connects in under 2 s, through an intercepted rule and an opaque one, and the proxy keeps its pid and stays under its limit.
 4. `t2-hostile-http`: random heads over valid TLS, 150 for each of 10 machines, so that the budget does not stop them first. The proxy's events count at least 1,400 that reached the parser; the proxy keeps its pid, and a healthy machine's request works at the end. The volume is the fuzz targets' work.
 5. `t2-upstream-hostile`: a server that answers with a head of 1 MiB, a body without an end, both framing fields, or `101`.
-6. Each check has a comment with its row's text and result, and a control that shows the attack works where no wall is.
+6. The old checks of this script count on 128 connections (150 tried, 22 refused, 128 held). They take `MAX_CONNECTIONS` from one place now, so that they also hold for D27 B.
+7. Each check has a comment with its row's text and result, and a control that shows the attack works where no wall is.
 
 **Check:** on the dev VM, under the lock: `scripts/m2-escape.sh` → every line `ok`, exit 0. The report shows each check red with its wall out.
 **Commit:** `escape suite: interception rows of the threats page`
