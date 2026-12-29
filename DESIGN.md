@@ -283,7 +283,8 @@ before any workload.
 - **A template may hold one boot program, `/sandpiper/boot`,** for a service
   that needs guest root, such as a Docker daemon. The guest agent starts it
   once, as guest root, just before the first exec that is not the wall probe,
-  so it runs only after the walls are checked (§4.2). If it cannot be started,
+  so on a production host it runs only after the walls are checked (§4.2;
+  development without the sandbox has no such check). If it cannot be started,
   the exec is refused. It is not under the confinement of §7.2, and it is not
   counted in `pids`. A workload that may command it, as with a Docker socket,
   can become guest root, so for such a template **only the host-side walls
@@ -298,7 +299,8 @@ before any workload.
   machine. Nothing the guest says about its own identity is trusted.
 - **Workloads cannot reach vsock.** Every workload process runs as an
   unprivileged uid with no capabilities and a seccomp filter that refuses
-  `socket(AF_VSOCK, …)`. Root inside the guest is reserved for the guest agent.
+  `socket(AF_VSOCK, …)`. Root inside the guest is reserved for the guest agent
+  and a template's boot program.
   The uid drop and this one seccomp rule come in M1; the configurable
   confinement of §7.2 comes in M2.
 - **Guest messages are untrusted input.** The protocol is length-prefixed
