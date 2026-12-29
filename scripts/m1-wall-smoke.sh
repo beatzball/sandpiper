@@ -34,7 +34,7 @@ start() { # [env...] BIN_DIR
   TOKEN=$(sudo cat "$STATE/token")
 }
 stop() { sudo kill -TERM "$(pgrep -P "$daemon" -x sandpiperd || echo "$daemon")" 2>/dev/null; wait "$daemon" 2>/dev/null; daemon=; }
-cleanup() { [ -n "$daemon" ] && stop; sudo nft delete table inet sandpiper 2>/dev/null; sudo rm -rf "$STATE" "$STATE.log" "$STATE.pool.json"; }
+cleanup() { [ -n "$daemon" ] && stop; sudo nft delete table inet sandpiper 2>/dev/null; sudo rm -rf "$STATE" "$STATE.log" "$STATE.pool.json" "$STATE.boot"; }
 trap cleanup EXIT
 
 api() {
@@ -77,6 +77,38 @@ check "node template runs node" "2" "$(api POST "/v1/machines/$N/exec" '{"cmd":[
 import base64, json, sys
 print("".join(base64.b64decode(json.loads(l)["data"]).decode() for l in sys.stdin if l.strip() and l.startswith("{") and json.loads(l)["type"] == "exec.stdout").strip())')"
 api DELETE "/v1/machines/$N" >/dev/null
+
+# A template with a boot program: it runs as guest root, once, and not before
+# the first exec, so not before or during the wall check.
+exec_out() { # machine, shell script
+  api POST "/v1/machines/$1/exec" "{\"cmd\":[\"sh\",\"-c\",\"$2\"]}" | python3 -c '
+import base64, json, sys
+print("".join(base64.b64decode(json.loads(l)["data"]).decode() for l in sys.stdin if l.startswith("{") and json.loads(l)["type"] in ("exec.stdout", "exec.stderr")).strip())'
+}
+boot_template() { # name, mode
+  sudo cp "$STATE/templates/base.img" "$STATE/templates/$1.img"
+  sudo debugfs -w -f - "$STATE/templates/$1.img" >/dev/null 2>&1 <<EOF
+cd /sandpiper
+write $STATE.boot boot
+set_inode_field boot mode $2
+set_inode_field boot uid 0
+set_inode_field boot gid 0
+EOF
+}
+printf '#!/bin/sh\necho "$(id -u) $(cut -d. -f1 /proc/uptime)" >>/etc/boot.log\n' >"$STATE.boot"
+boot_template boot 0100755
+boot_template boot-broken 0100644
+M=$(api POST /v1/machines '{"template":"boot"}' | field '["id"]')
+sleep 4
+check "a boot program runs once, as guest root, and only from the first exec on" "0 1 late" \
+  "$(exec_out "$M" 'sleep 1; true' >/dev/null
+    exec_out "$M" 'read -r u t </etc/boot.log; n=$(wc -l </etc/boot.log); [ $t -ge 4 ] && w=late || w=early; echo $u $n $w')"
+check "  ...and the workload is still not root" "1000" "$(exec_out "$M" 'id -u')"
+api DELETE "/v1/machines/$M" >/dev/null
+M=$(api POST /v1/machines '{"template":"boot-broken"}' | field '["id"]')
+check "no command runs when the boot program cannot start" "1" \
+  "$(api POST "/v1/machines/$M/exec" '{"cmd":["true"]}' | grep -c "cannot start the template's boot program")"
+api DELETE "/v1/machines/$M" >/dev/null
 
 sudo nft add rule inet sandpiper input counter accept
 for _ in $(seq 30); do [ "$(curl -s "$URL/v1/health" | field '["ok"]')" = False ] && break; sleep 1; done

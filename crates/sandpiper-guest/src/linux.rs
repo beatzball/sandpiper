@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -52,10 +53,11 @@ pub fn serve() -> io::Result<()> {
         }
     };
     let listener = vsock_listen(GUEST_PORT)?;
+    let mut boot = Boot::of_template(Path::new(BOOT_PROGRAM));
     loop {
         let conn = vsock_accept(&listener)?;
         // One exchange at a time is enough for M0; the host serialises.
-        if let Err(e) = handle(conn, pids.as_mut(), views) {
+        if let Err(e) = handle(conn, pids.as_mut(), views, &mut boot) {
             eprintln!("sandpiper-guest: connection failed: {e}");
         }
         reap_orphans();
@@ -128,7 +130,7 @@ fn vsock_accept(listener: &OwnedFd) -> io::Result<File> {
 /// pids cgroup, limits that cannot be set, no staging area for views
 /// (`views` false), or a view that cannot be planned, it is refused (fails
 /// closed).
-fn handle(conn: File, pids: Option<&mut Pids>, views: bool) -> io::Result<()> {
+fn handle(conn: File, pids: Option<&mut Pids>, views: bool, boot: &mut Boot) -> io::Result<()> {
     let mut reader = conn.try_clone()?;
     let conn_fd = conn.as_raw_fd();
     let writer: Writer = Arc::new(Mutex::new(conn));
@@ -155,6 +157,15 @@ fn handle(conn: File, pids: Option<&mut Pids>, views: bool) -> io::Result<()> {
     };
     if !views {
         return refuse(&writer, "the guest has no filesystem views".into(), 126);
+    }
+    if !is_wall_probe(&req.argv)
+        && let Err(e) = boot.start()
+    {
+        return refuse(
+            &writer,
+            format!("cannot start the template's boot program: {e}"),
+            126,
+        );
     }
     let view = match View::plan(&req.confine, req.cwd.as_deref().unwrap_or("/")) {
         Ok(view) => view,
@@ -523,6 +534,57 @@ fn command(req: &ExecRequest, view: View, cgroup: ExecCgroup) -> Command {
     cmd
 }
 
+/// A program that a template may hold: see DESIGN.md §4.4.
+const BOOT_PROGRAM: &str = "/sandpiper/boot";
+
+/// The template's boot program. It runs once, as guest root, just before the
+/// first exec that is not the host's wall probe: nothing from the template
+/// may run until the walls are checked (§4.2), and the probe is always the
+/// first exec of a machine that the host agent starts.
+enum Boot {
+    Waiting(PathBuf),
+    /// Started, or the template has none.
+    Done,
+}
+
+impl Boot {
+    fn of_template(program: &Path) -> Self {
+        // A dangling link counts, so that it fails at the start and is seen.
+        if program.symlink_metadata().is_ok() {
+            Boot::Waiting(program.into())
+        } else {
+            Boot::Done
+        }
+    }
+
+    /// Start it, if that is still to do. After an error the next exec tries
+    /// again, so no command runs beside a program that never started.
+    fn start(&mut self) -> io::Result<()> {
+        if let Boot::Waiting(program) = self {
+            // Not waited for: `reap_orphans` takes it when it ends. Its own
+            // group, so that the end of an exec does not end it.
+            Command::new(program)
+                .process_group(0)
+                .current_dir("/")
+                .env_clear()
+                .env("PATH", DEFAULT_PATH)
+                .stdin(Stdio::null())
+                .spawn()?;
+            *self = Boot::Done;
+        }
+        Ok(())
+    }
+}
+
+/// Whether this is the host's wall check (`walls.rs` in the host agent). Only
+/// the host chooses an exec's argv, so a workload cannot use this.
+fn is_wall_probe(argv: &[String]) -> bool {
+    argv.iter()
+        .take(3)
+        .map(String::as_str)
+        .eq(["/sandpiper/guest", "probe", "walls"])
+}
+
 /// Reap orphaned processes. The agent may be PID 1, so anything a command
 /// left behind is reparented here and must be waited for.
 fn reap_orphans() {
@@ -534,4 +596,54 @@ fn reap_orphans() {
 fn send(writer: &Mutex<File>, frame: &Frame) -> io::Result<()> {
     let mut w = writer.lock().expect("writer lock");
     write_frame(&mut *w, frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn words(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_the_wall_probe_keeps_the_boot_program_waiting() {
+        let probe = ["/sandpiper/guest", "probe", "walls", "--pids", "64"];
+        assert!(is_wall_probe(&words(&probe)));
+        assert!(!is_wall_probe(&words(&probe[..2])));
+        assert!(!is_wall_probe(&words(&["sh", "-c", "probe walls"])));
+        assert!(!is_wall_probe(&[]));
+    }
+
+    #[test]
+    fn a_boot_program_starts_once_and_a_failed_start_is_tried_again() {
+        let dir = std::env::temp_dir().join(format!("boot-program-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, log) = (dir.join("boot"), dir.join("log"));
+        assert!(matches!(Boot::of_template(&program), Boot::Done));
+
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho started >>{}\n", log.display()),
+        )
+        .unwrap();
+        let mut boot = Boot::of_template(&program);
+        // Not executable.
+        assert!(boot.start().is_err());
+        assert!(boot.start().is_err());
+
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        boot.start().unwrap();
+        boot.start().unwrap();
+        for _ in 0..500 {
+            if std::fs::read_to_string(&log).is_ok_and(|l| l.ends_with('\n')) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
