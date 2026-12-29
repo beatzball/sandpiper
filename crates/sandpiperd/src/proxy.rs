@@ -14,6 +14,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -60,6 +61,8 @@ const EXIT_GRACE: Duration = Duration::from_millis(500);
 const MAX_STRAY: u32 = 1000;
 /// The most bytes of one line of the proxy's output in the log.
 const MAX_LOG_LINE: usize = 4096;
+/// Even "0.0.0.0/0" takes 12 bytes with quotes and a separator.
+const MAX_DENY_ENTRIES: usize = MAX_MESSAGE / 12;
 
 /// Keep proxy text on one line, including the whitespace sanitize allows.
 pub(crate) fn clean(text: &str, limit: usize) -> String {
@@ -125,7 +128,7 @@ struct Shared {
 struct State {
     /// The running process; `None` while there is none.
     live: Option<Live>,
-    capacity: usize,
+    max_machines: usize,
     /// Counts the processes that went live.
     epoch: u64,
     /// Why there is no process.
@@ -142,6 +145,38 @@ struct Live {
     /// To the thread that writes, so that no caller waits on the proxy, and
     /// the reader never does.
     out: mpsc::SyncSender<Outgoing>,
+    pending: Arc<Pending>,
+}
+
+/// Count the large payloads separately, including the one being sent.
+/// The send timeout starts anew for each packet.
+struct Pending {
+    adds: AtomicUsize,
+    max_adds: usize,
+    lists: AtomicUsize,
+}
+
+impl Pending {
+    fn reserve(&self, message: &ToProxy) -> bool {
+        match message {
+            ToProxy::Add { .. } => self.adds.fetch_add(1, Ordering::Relaxed) < self.max_adds,
+            // Two reports in five seconds, an interface refresh, catch-up
+            // and the API listen address.
+            ToProxy::Deny { deny } => {
+                deny.len() <= MAX_DENY_ENTRIES && self.lists.fetch_add(1, Ordering::Relaxed) < 5
+            }
+            _ => true,
+        }
+    }
+
+    fn sent(&self, message: &ToProxy) {
+        let count = match message {
+            ToProxy::Add { .. } => &self.adds,
+            ToProxy::Deny { .. } => &self.lists,
+            _ => return,
+        };
+        count.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A message, and the descriptors that go with it.
@@ -176,7 +211,7 @@ impl State {
     /// Send to the running process, if there is one.
     fn send(&self, message: ToProxy, sockets: Vec<OwnedFd>) {
         if let Some(live) = &self.live
-            && live.out.try_send((message, sockets)).is_err()
+            && (!live.pending.reserve(&message) || live.out.try_send((message, sockets)).is_err())
         {
             close(&live.channel);
         }
@@ -251,7 +286,7 @@ impl Proxy {
     fn idle(deny: Vec<Cidr>, down: &'static str, timing: Timing) -> Proxy {
         let state = State {
             live: None,
-            capacity: 0,
+            max_machines: 0,
             epoch: 0,
             down,
             deny,
@@ -280,12 +315,7 @@ impl Proxy {
         launch: impl FnMut() -> io::Result<Launched> + Send + 'static,
     ) -> io::Result<Proxy> {
         let proxy = Self::idle(deny, "the egress proxy is starting", timing);
-        // One configure, one stray burst and room for deny updates. Per machine:
-        // 2048 queued records, a fresh 1000 + 10/s for 5 s, and add/activate/remove.
-        proxy.shared.lock().capacity = max_machines
-            .checked_mul(4096)
-            .and_then(|n| n.checked_add(1024))
-            .ok_or_else(|| io::Error::other("too many machines for the proxy queue"))?;
+        proxy.shared.lock().max_machines = max_machines;
         let shared = Arc::clone(&proxy.shared);
         let (first, started) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -428,6 +458,8 @@ impl Proxy {
     pub fn set_deny(&self, deny: Vec<Cidr>) {
         let mut state = self.shared.lock();
         state.deny.clone_from(&deny);
+        // Deduplication on the host can leave spare capacity.
+        let deny = deny.into_boxed_slice().into_vec();
         state.send(ToProxy::Deny { deny }, Vec::new());
     }
 
@@ -561,7 +593,16 @@ impl Shared {
         channel: &Arc<Channel>,
     ) -> io::Result<u64> {
         let mut state = self.lock();
-        let (out, messages) = mpsc::sync_channel(state.capacity);
+        // Configure, 1000 strays and deny updates. Per machine: 2048 records,
+        // a fresh 1000 + 10/s for 5 s, and add/activate/remove. At 16 machines
+        // the writer with IDs, 32 adds and six lists takes <9 MiB, and the
+        // record and probe queues with 253-byte names take <13 MiB (22 MiB total).
+        let capacity = state
+            .max_machines
+            .checked_mul(4096)
+            .and_then(|n| n.checked_add(1024))
+            .ok_or_else(|| io::Error::other("too many machines for the proxy queue"))?;
+        let (out, messages) = mpsc::sync_channel(capacity);
         if state.stopping {
             return Err(io::Error::other("the host agent is stopping"));
         }
@@ -578,11 +619,18 @@ impl Shared {
             out.try_send(message)
                 .map_err(|_| io::Error::other("proxy queue full during restart"))?;
         }
-        write_on_a_thread(Arc::clone(channel), messages)?;
+        let pending = Arc::new(Pending {
+            adds: AtomicUsize::new(state.machines.len()),
+            // One restart and a full round of replacements.
+            max_adds: 2 * state.max_machines,
+            lists: AtomicUsize::new(0),
+        });
+        write_on_a_thread(Arc::clone(channel), messages, Arc::clone(&pending))?;
         state.epoch += 1;
         state.live = Some(Live {
             channel: Arc::clone(channel),
             out,
+            pending,
         });
         Ok(state.epoch)
     }
@@ -656,7 +704,8 @@ impl Shared {
             } => {
                 let served = state.machines.contains_key(machine);
                 // The proxy waits for an answer before it connects.
-                if !served && *allowed {
+                // ids::new_id("m") makes "m_" and sixteen hex digits.
+                if !served && *allowed && crate::ids::is_id(machine, "m") {
                     let answer = ToProxy::Recorded {
                         machine: machine.clone(),
                         id: *id,
@@ -777,7 +826,11 @@ fn await_ready(channel: &Channel, timing: &Timing) -> io::Result<()> {
 }
 
 /// Send each message in order. A process that does not take them is ended.
-fn write_on_a_thread(channel: Arc<Channel>, messages: mpsc::Receiver<Outgoing>) -> io::Result<()> {
+fn write_on_a_thread(
+    channel: Arc<Channel>,
+    messages: mpsc::Receiver<Outgoing>,
+    pending: Arc<Pending>,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("proxy-writer".into())
         .spawn(move || {
@@ -789,6 +842,7 @@ fn write_on_a_thread(channel: Arc<Channel>, messages: mpsc::Receiver<Outgoing>) 
                     close(&channel);
                     return;
                 }
+                pending.sent(&message);
             }
         })?;
     Ok(())
@@ -1320,17 +1374,18 @@ mod tests {
     fn a_thousand_messages_for_unknown_machines_end_the_process() {
         let t = started(timing());
         add(&t, &t.end, "m1", false);
+        let gone = "m_0123456789abcdef";
         // An allowed decision for an unknown machine is answered no, which
         // also shows that the host has read this far.
-        say(&t.end, decision("gone", 1, true));
-        assert_eq!(next(&t.end), recorded("gone", 1, false));
+        say(&t.end, decision(gone, 1, true));
+        assert_eq!(next(&t.end), recorded(gone, 1, false));
         for _ in 0..(MAX_STRAY - 3) {
-            say(&t.end, decision("gone", 2, false));
+            say(&t.end, decision(gone, 2, false));
         }
         // Messages about a served machine do not count.
         say(&t.end, decision("m1", 3, false));
-        say(&t.end, decision("gone", 4, true));
-        assert_eq!(next(&t.end), recorded("gone", 4, false));
+        say(&t.end, decision(gone, 4, true));
+        assert_eq!(next(&t.end), recorded(gone, 4, false));
         t.proxy.set_deny(vec![]);
         assert_eq!(next(&t.end), deny(&[]), "ended too early");
 
@@ -1492,6 +1547,45 @@ mod tests {
         assert_eq!(wait(59), 30);
         assert_eq!(wait(60), 1);
         assert_eq!(wait(1), 2);
+    }
+
+    #[test]
+    fn a_slow_writer_cannot_collect_rules_across_machine_replacements() {
+        let t = started(timing());
+        let (tx, rx) = mpsc::sync_channel(10);
+        let mut state = t.proxy.shared.lock();
+        state.live.as_mut().unwrap().out = tx;
+        for _ in 0..3 {
+            state.send(add_message("m1", false), Vec::new());
+        }
+        drop(state);
+        assert_eq!(rx.try_iter().count(), 2);
+        t.fakes.down();
+    }
+
+    #[test]
+    fn a_slow_writer_cannot_hold_a_sixth_deny_update() {
+        let t = started(timing());
+        let (tx, rx) = mpsc::sync_channel(10);
+        t.proxy.shared.lock().live.as_mut().unwrap().out = tx;
+        for _ in 0..6 {
+            t.proxy.set_deny(vec![cidr("1.1.1.1")]);
+        }
+        assert_eq!(rx.try_iter().count(), 5);
+        t.fakes.down();
+    }
+
+    #[test]
+    fn a_long_stray_machine_gets_no_answer() {
+        let t = started(timing());
+        say(&t.end, decision(&"x".repeat(60 * 1024), 1, true));
+        say(&t.end, decision("bad", 3, true));
+        // A plausible stray makes a FIFO barrier for the writer.
+        say(&t.end, decision("m_0123456789abcdef", 2, true));
+        let ToProxy::Recorded { id, .. } = next(&t.end) else {
+            panic!("expected an answer");
+        };
+        assert_eq!(id, 2);
     }
 
     #[test]
