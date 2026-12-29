@@ -3,15 +3,32 @@
 //!
 //! ```text
 //! sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N]
-//!            [--cpus N] [--mem MIB] [--pool-policy PATH] [--allow-weak-host]
+//!            [--cpus N] [--mem MIB] [--pool-policy PATH]
+//!            [--resolver IP[:PORT]] [--proxy PATH] [--egress-deny CIDR]...
+//!            [--public-address auto|none|IP]
+//!            [--public-address-from NAME@IP] [--allow-weak-host]
 //! ```
 //!
 //! Templates are disk images at `<state>/templates/<name>.img`, each with
 //! an optional policy layer beside it at `<name>.policy.json` (§7.1). The
 //! pool policy is the `--pool-policy` file, which may only narrow what the
-//! flags allow; without one, machines have no network. The API
-//! token is read from `<state>/token`, made on first start. On Linux the
-//! host agent runs as root and sandboxes every VMM; setting
+//! flags allow; without one, machines have no network. `--resolver`
+//! is the DNS server the egress proxy asks (§7.3), port 53 if left out;
+//! without it, the first IPv4 `nameserver` in `/etc/resolv.conf`. `--proxy`
+//! is the egress proxy binary, `sandpiper-proxy` beside this one if left
+//! out. It runs only if the pool policy allows egress, and then the host
+//! agent does not start without it.
+//!
+//! The proxy never connects to an address on its deny list: each
+//! `--egress-deny` block (at most 200), the host's own global addresses, a
+//! global `--listen` address, and its public address. With
+//! `--public-address auto`, the default, the proxy asks the DNS server of
+//! `--public-address-from` (port 53) for that address, and no allowlist
+//! machine starts before the answer. An IP in its place gives the address,
+//! and `none` says that the host has none.
+//!
+//! The API token is read from `<state>/token`, made on first start. On
+//! Linux the host agent runs as root and sandboxes every VMM; setting
 //! `SANDPIPER_UNSANDBOXED=1` skips the sandbox, for development only.
 //!
 //! A sandboxing host agent refuses to start on a host with SMT
@@ -21,18 +38,24 @@
 mod api;
 #[cfg(target_os = "linux")]
 mod cgroup;
+mod deny;
 mod events;
 #[cfg(target_os = "linux")]
 mod firewall;
 mod ids;
 mod machines;
+#[cfg(target_os = "linux")]
+mod netns;
 mod policy;
+#[cfg(target_os = "linux")]
+mod proxy;
 #[cfg(target_os = "linux")]
 mod walls;
 
 use std::fs;
 use std::future::IntoFuture;
 use std::io::{self, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -46,6 +69,8 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const MAX: Duration = Duration::from_secs(4 * 3600);
 const EXEC_MAX: Duration = Duration::from_secs(3600);
 
+const DNS_PORT: u16 = 53;
+
 struct Opts {
     listen: String,
     state: PathBuf,
@@ -54,6 +79,9 @@ struct Opts {
     cpus: u8,
     mem: u32,
     pool_policy: Option<PathBuf>,
+    resolver: Option<SocketAddrV4>,
+    proxy: Option<PathBuf>,
+    egress: deny::Settings,
     allow_weak_host: bool,
 }
 
@@ -66,6 +94,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         cpus: 1,
         mem: 512,
         pool_policy: None,
+        resolver: None,
+        proxy: None,
+        egress: deny::Settings::default(),
         allow_weak_host: false,
     };
     let mut it = args.iter();
@@ -91,11 +122,39 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     .map_err(|_| "--mem must be a number")?
             }
             "--pool-policy" => o.pool_policy = Some(val("--pool-policy")?.into()),
+            "--resolver" => o.resolver = Some(parse_resolver(&val("--resolver")?)?),
+            "--proxy" => o.proxy = Some(val("--proxy")?.into()),
+            "--egress-deny" => o.egress.add_deny(&val("--egress-deny")?)?,
+            "--public-address" => {
+                o.egress.public = deny::parse_public_address(&val("--public-address")?)?
+            }
+            "--public-address-from" => {
+                o.egress.from = deny::parse_lookup(&val("--public-address-from")?)?
+            }
             "--allow-weak-host" => o.allow_weak_host = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
     Ok(o)
+}
+
+/// `IP[:PORT]`, IPv4 only, as the proxy connects on IPv4 only (§7.3).
+fn parse_resolver(s: &str) -> Result<SocketAddrV4, String> {
+    s.parse()
+        .or_else(|_| s.parse().map(|ip| SocketAddrV4::new(ip, DNS_PORT)))
+        .ok()
+        .filter(|r| r.port() != 0)
+        .ok_or_else(|| "--resolver must be an IPv4 address, as IP or IP:PORT".into())
+}
+
+/// The first IPv4 `nameserver` in the text of `/etc/resolv.conf`.
+fn first_ipv4_nameserver(resolv_conf: &str) -> Option<SocketAddrV4> {
+    resolv_conf.lines().find_map(|line| {
+        let rest = line.strip_prefix("nameserver")?;
+        let value = rest.strip_prefix([' ', '\t'])?.split_whitespace().next()?;
+        let ip: Ipv4Addr = value.parse().ok()?;
+        Some(SocketAddrV4::new(ip, DNS_PORT))
+    })
 }
 
 fn main() -> ExitCode {
@@ -105,7 +164,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("sandpiperd: {e}");
             eprintln!(
-                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--allow-weak-host]"
+                "usage: sandpiperd [--listen ADDR] [--state DIR] [--vmm PATH] [--max-machines N] [--cpus N] [--mem MIB] [--pool-policy PATH] [--resolver IP[:PORT]] [--proxy PATH] [--egress-deny CIDR]... [--public-address auto|none|IP] [--public-address-from NAME@IP] [--allow-weak-host]"
             );
             return ExitCode::from(2);
         }
@@ -147,10 +206,23 @@ fn run(o: Opts) -> io::Result<()> {
             eprintln!("sandpiperd: WARNING: weak host accepted: {list}");
         }
     }
-    let vmm = match o.vmm {
-        Some(p) => p,
-        None => std::env::current_exe()?.with_file_name("sandpiper-vmm"),
+    let resolver = o.resolver.or_else(|| {
+        let text = fs::read("/etc/resolv.conf").unwrap_or_default();
+        first_ipv4_nameserver(&String::from_utf8_lossy(&text))
+    });
+    let beside = |given: Option<PathBuf>, name: &str| -> io::Result<PathBuf> {
+        match given {
+            Some(path) => Ok(path),
+            None => Ok(std::env::current_exe()?.with_file_name(name)),
+        }
     };
+    if o.egress.public == deny::PublicAddress::None {
+        eprintln!(
+            "sandpiperd: --public-address none: this host has no public address of its own, so the egress deny list gets none"
+        );
+    }
+    let vmm = beside(o.vmm, "sandpiper-vmm")?;
+    let proxy = beside(o.proxy, "sandpiper-proxy")?;
     #[cfg(feature = "wall-tests")]
     {
         eprintln!("sandpiperd: TEST BUILD (wall-tests): never use this binary for real machines");
@@ -171,6 +243,9 @@ fn run(o: Opts) -> io::Result<()> {
             sandbox,
             max_machines: o.max_machines,
             pool,
+            resolver,
+            proxy,
+            egress: o.egress,
         },
         Arc::clone(&log),
     )?;
@@ -193,6 +268,8 @@ fn run(o: Opts) -> io::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(&o.listen).await?;
+        // Before the first request: no machine exists yet.
+        mgr.deny_listen(listener.local_addr()?.ip());
         eprintln!(
             "sandpiperd: listening on {}; token in {}",
             listener.local_addr()?,
@@ -216,6 +293,8 @@ fn run(o: Opts) -> io::Result<()> {
             if !m.wait_empty(Duration::from_secs(15)) {
                 eprintln!("sandpiperd: some machines were still stopping at exit");
             }
+            // After the machines: they may use it until the end.
+            m.stop_proxy();
         })
         .await;
         let _ = drain_tx.send(());
@@ -317,4 +396,94 @@ pub fn sanitize(s: &str, max: usize) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver_flag(value: &str) -> Result<Option<SocketAddrV4>, String> {
+        parse(&["--resolver".into(), value.into()]).map(|o| o.resolver)
+    }
+
+    fn addr(s: &str) -> Option<SocketAddrV4> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn resolver_flag_takes_an_ipv4_address_and_a_port() {
+        assert_eq!(resolver_flag("1.1.1.1"), Ok(addr("1.1.1.1:53")));
+        assert_eq!(resolver_flag("127.0.0.53:53"), Ok(addr("127.0.0.53:53")));
+        assert_eq!(resolver_flag("10.0.0.2:5353"), Ok(addr("10.0.0.2:5353")));
+    }
+
+    #[test]
+    fn resolver_flag_refuses_all_else() {
+        for bad in [
+            "",
+            "::1",
+            "[::1]:53",
+            "1.1.1.1:0",
+            "1.1.1.1:",
+            "1.1.1.1:65536",
+            "1.1.1",
+            "dns.example",
+        ] {
+            assert!(resolver_flag(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert!(parse(&["--resolver".into()]).is_err());
+    }
+
+    fn flags(args: &[&str]) -> Result<Opts, String> {
+        parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn deny_flags_default_to_a_looked_up_public_address() {
+        assert_eq!(flags(&[]).unwrap().egress, deny::Settings::default());
+    }
+
+    #[test]
+    fn deny_flags_are_read() {
+        let egress = flags(&[
+            "--egress-deny",
+            "9.9.9.0/24",
+            "--egress-deny",
+            "1.1.1.1",
+            "--public-address",
+            "none",
+            "--public-address-from",
+            "a.example.com@8.8.8.8",
+        ])
+        .unwrap()
+        .egress;
+        let deny: Vec<String> = egress.operator.iter().map(ToString::to_string).collect();
+        assert_eq!(deny, ["9.9.9.0/24", "1.1.1.1/32"]);
+        assert_eq!(egress.public, deny::PublicAddress::None);
+        assert_eq!(egress.from.name, "a.example.com");
+        assert_eq!(egress.from.server, "8.8.8.8:53".parse().unwrap());
+        for name in ["--egress-deny", "--public-address", "--public-address-from"] {
+            assert!(flags(&[name]).is_err(), "{name} without a value");
+            assert!(flags(&[name, "nonsense"]).is_err(), "{name} nonsense");
+        }
+    }
+
+    #[test]
+    fn resolv_conf_gives_the_first_ipv4_nameserver() {
+        let text = "# nameserver 9.9.9.9\n; nameserver 9.9.9.9\nsearch lan\nnameserver fe80::1%eth0\nnameserver ::1\nnameserver\t10.0.0.2  \nnameserver 1.1.1.1\n";
+        assert_eq!(first_ipv4_nameserver(text), addr("10.0.0.2:53"));
+    }
+
+    #[test]
+    fn resolv_conf_without_an_ipv4_nameserver_gives_none() {
+        for text in [
+            "",
+            "# nameserver 9.9.9.9\noptions edns0\n",
+            "nameserver ::1\n",
+            "nameserver\n",
+            "nameservers 1.1.1.1\n",
+        ] {
+            assert_eq!(first_ipv4_nameserver(text), None, "{text:?}");
+        }
+    }
 }

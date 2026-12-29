@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cgroup::{ExecCgroup, Pids};
 use crate::confine;
+use crate::net;
 use crate::view::{self, View};
 use sandpiper_proto::{
     DEFAULT_OUTPUT_CAP, ExecRequest, ExitStatus, Frame, GUEST_PORT, PROTOCOL_VERSION, read_frame,
@@ -30,6 +31,9 @@ type Writer = Arc<Mutex<File>>;
 
 pub fn serve() -> io::Result<()> {
     confine::mix_host_entropy()?;
+    // The link of an `allowlist` machine. Before the port is served, so the
+    // host never talks to a machine that is half set up.
+    net::setup();
     // Without the pids cgroup the agent still answers, so the host learns
     // why, but refuses every exec (`handle`).
     let mut pids = match Pids::setup() {

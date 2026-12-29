@@ -1,5 +1,8 @@
 # The sandpiper host agent. Install the binaries first:
-#   sudo install -m 0755 target/release/sandpiperd target/release/sandpiper-vmm /usr/local/bin/
+#   sudo install -m 0755 target/release/sandpiperd target/release/sandpiper-vmm \
+#     target/release/sandpiper-proxy /usr/local/bin/
+# A pool that allows egress needs sandpiper-proxy beside sandpiperd (or
+# --proxy), else the host agent does not start.
 [Unit]
 Description=sandpiper host agent
 After=network-online.target

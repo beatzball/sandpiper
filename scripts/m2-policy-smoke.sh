@@ -12,7 +12,7 @@ scripts/m1-image.sh >/dev/null || exit 1
 TEMPLATE=node scripts/m1-image.sh >/dev/null || exit 1
 cargo build -q --release -p sandpiper-vmm -p sandpiperd || exit 1
 
-STATE=$(mktemp -d /var/tmp/sandpiperd-policy.XXXXXX)
+STATE=$(mktemp -d /var/tmp/sandpiperd-policy.XXXXXX) || exit 1
 PORT=17201
 URL=http://127.0.0.1:$PORT
 D=target/release/sandpiperd
@@ -29,7 +29,7 @@ start() { # [sandpiperd flags...]
   TOKEN=$(sudo cat "$STATE/token")
 }
 stop() { sudo kill -TERM "$(pgrep -P "$daemon" -x sandpiperd || echo "$daemon")" 2>/dev/null; wait "$daemon" 2>/dev/null; daemon=; }
-cleanup() { [ -n "$daemon" ] && stop; sudo rm -rf "$STATE" "$STATE".*; }
+cleanup() { [ -n "$daemon" ] && stop; sudo rm -rf "$STATE" "$STATE.log" "$STATE.npm" "$STATE.pool.json" "$STATE.wide.json"; }
 trap cleanup EXIT
 
 # api METHOD PATH [JSON] — prints the body, then the status on its own line.

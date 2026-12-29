@@ -164,7 +164,20 @@ export type MachineEvent =
   | Event<'machine.checked', { walls: string[] }>
   | Event<'machine.running', { readyMs: number }>
   | Event<'machine.failed', { reason: string }>
-  | Event<'machine.destroyed', { reason: string }>;
+  | Event<'machine.destroyed', { reason: string }>
+  | NetEvent;
+
+/** What an `allowlist` machine did on the network (§7.3). */
+export type NetEvent =
+  // Allowed, not connected: an upstream that does not answer adds no event.
+  | Event<'net.allowed', { host: string; port: number; address: string }>
+  // `reason` is any string, so a newer host can add reasons.
+  | Event<'net.denied', { kind: 'name' | 'connect'; host?: string; port?: number; address?: string; reason: string }>
+  // New packets dropped since the last such event. `connections` counts
+  // connection attempts over the rate limit.
+  | Event<'net.dropped', { udp: number; icmp: number; ipv6: number; connections: number; other: number }>
+  // The host took the machine's network away.
+  | Event<'net.down', { reason: string }>;
 
 export type ExecEvent =
   | Event<'exec.started', { exec: string; cmd: string[] }>

@@ -300,6 +300,13 @@ fn host(h: &str) -> Result<(), String> {
     for label in name.split('.') {
         host_label(label).map_err(|reason| format!("{h:?}: {reason}"))?;
     }
+    // The wall check asks the egress proxy for a name under `invalid`, and no
+    // rule may allow it (§4.2).
+    if name.rsplit('.').next() == Some("invalid") {
+        return Err(format!(
+            "{h:?} is under `invalid`, a reserved name that never resolves (RFC 6761)"
+        ));
+    }
     Ok(())
 }
 
@@ -805,6 +812,16 @@ mod tests {
             "two labels",
         );
         assert!(host("").is_err());
+    }
+
+    #[test]
+    fn hosts_under_invalid_are_refused() {
+        for h in ["*.invalid", "a.invalid", "*.a.invalid"] {
+            assert_refused(&host(h).expect_err(h), "net.allow[0].host", "RFC 6761");
+        }
+        for h in ["invalid.com", "*.invalid.com", "a.notinvalid"] {
+            assert!(host(h).is_ok(), "{h}");
+        }
     }
 
     #[test]

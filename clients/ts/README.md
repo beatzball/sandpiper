@@ -128,8 +128,40 @@ await machine.exec(['npm', 'test'], {
 - `MachineInfo.policy` and the `machine.created` event carry the resolved
   `Policy`, with every field given.
 - A host can refuse with a 501 what it cannot enforce yet, such as
-  `net.egress: 'allowlist'` or `secrets`. A host without policies refuses
-  `policy` as an unknown field.
+  `secrets`. A host without policies refuses `policy` as an unknown field.
+
+### Network
+
+A machine has no network unless its policy says `egress: 'allowlist'`. It
+may then reach only the hosts in `allow`. The host's pool and the template
+must allow them too.
+
+```ts
+const { machine } = await client.createMachine({
+  template: 'node',
+  policy: { net: { egress: 'allowlist', allow: [{ host: 'example.com' }] } }, // port 443
+});
+await machine.exec(['node', '-e', "fetch('https://example.org').catch(() => {})"]);
+await machine.destroy();
+
+// The log ends at machine.destroyed, so this loop ends too.
+for await (const event of client.events(machine.id)) {
+  if (event.type === 'net.denied') console.log(event.reason, event.host ?? event.address);
+}
+```
+
+Network events are in the machine's log. `events()` yields them;
+`exec()` and `execStream()` do not.
+
+| type | fields | meaning |
+|---|---|---|
+| `net.allowed` | `host`, `port`, `address` | the host allowed a connection; this does not say that it connected |
+| `net.denied` | `kind` (`name` or `connect`), `reason`, and `host`, `port`, `address` when known | a lookup or a connection was refused |
+| `net.dropped` | `udp`, `icmp`, `ipv6`, `connections`, `other` | counts of new dropped packets; `connections` are attempts over the rate limit |
+| `net.down` | `reason` | the host took the machine's network away |
+
+The host does not yet enforce `methods` or `pathPrefix`, and answers a rule
+that has them with a 501.
 
 ## Events
 

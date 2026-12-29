@@ -399,6 +399,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandpiper-proxy"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "sandpiper-policy",
+ "sandpiper-seccomp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "sandpiper-seccomp"
 version = "0.0.0"
 dependencies = [
@@ -424,6 +436,7 @@ dependencies = [
  "rusqlite",
  "sandpiper-policy",
  "sandpiper-proto",
+ "sandpiper-proxy",
  "serde",
  "serde_json",
  "tokio",
@@ -587,6 +600,7 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",

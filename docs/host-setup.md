@@ -137,9 +137,10 @@ start machines with a wall open on purpose. Never install those.
 ### 4.2 Run the host agent
 
 ```sh
-cargo build --release -p sandpiperd -p sandpiper-vmm
+cargo build --release -p sandpiperd -p sandpiper-vmm -p sandpiper-proxy
 TEMPLATE=node scripts/m1-image.sh                 # Alpine + Node.js
-sudo install -m 0755 target/release/sandpiperd target/release/sandpiper-vmm /usr/local/bin/
+sudo install -m 0755 target/release/sandpiperd target/release/sandpiper-vmm \
+  target/release/sandpiper-proxy /usr/local/bin/
 sudo install -D -m 0644 target/m1/base.img /var/lib/sandpiper/templates/base.img
 sudo install -D -m 0644 target/m1/node.img /var/lib/sandpiper/templates/node.img
 sudo install -m 0644 packaging/sandpiperd.service /etc/systemd/system/
@@ -162,7 +163,9 @@ Only on a box that never runs untrusted code, such as the dev VM, pass
 
 At start it installs its own nftables table, `inet sandpiper`, and checks
 it every 10 s. If another program changes it, `GET /v1/health` reports why
-and no new machine starts until the host agent is restarted. Every machine
+and no new machine starts until the host agent is restarted. Every running
+`allowlist` machine also loses its network for good, with a `net.down`
+event. One failed `nft` read of the table is enough for this. Every machine
 is wall-checked before it is handed out; a machine that fails is
 `failed`, with the reason in its events.
 
@@ -191,9 +194,15 @@ what the flags allow, with `egress: "none"`. Under systemd, add the flag to
 }
 ```
 
-Keep `egress: "none"` until M2 part 2: a machine whose policy allows a
-network is refused with `egress allowlists arrive in M2 part 2`. A create
-is also refused when the template image is larger than `diskMb`.
+With this file no machine has a network. To allow one host, use this
+`net` part instead:
+
+```json
+  "net": { "egress": "allowlist", "allow": [{ "host": "registry.npmjs.org" }], "expose": false },
+```
+
+A rule's `port` is 443 if left out. A host under `invalid` is refused. A
+create is also refused when the template image is larger than `diskMb`.
 
 A template may have a policy file beside its image,
 `<state>/templates/<name>.policy.json` (here
@@ -209,6 +218,68 @@ it with 400. A template file:
   "time": { "execMaxMs": 300000 }
 }
 ```
+
+#### Network access (egress)
+
+A pool that allows egress needs `sandpiper-proxy` beside `sandpiperd`, or
+`--proxy PATH`. Without it the host agent does not start.
+
+**Memory.** All machines share one proxy. It may use 128 MiB, plus 64 MiB for
+each machine of `--max-machines`: 1152 MiB for the default of 16. This is a
+ceiling. The proxy takes about 1 MiB at the start, and more only for
+connections: up to 58 MiB for a machine that fills all of its 128. Leave room
+for it beside the machines' own memory. Linux also has one limit for all TCP
+memory of a host, `net.ipv4.tcp_mem`, in pages. On a small host it is lower
+than this ceiling, and connections then get slow before the proxy is full.
+
+**Speed.** The proxy keeps little data for each connection, so one connection
+to a far site is slower than without it. At a round trip of 100 ms it gets
+about 1.2 MiB/s down and 0.7 MiB/s up. A program that opens several
+connections gets that for each one.
+
+**TLS only.** A connection must start with a TLS hello that names an allowed
+host. Plain HTTP and SSH are refused. A rule with `methods` or `pathPrefix`
+is refused with 501 until M2 part 3.
+
+| Flag | What it does |
+|---|---|
+| `--proxy PATH` | The egress proxy binary. Default: `sandpiper-proxy` beside `sandpiperd`. |
+| `--resolver IP[:PORT]` | The DNS server the proxy asks, IPv4 only, port 53 if left out. Default: the first IPv4 `nameserver` in `/etc/resolv.conf`. With neither, `allowlist` creates get 503. |
+| `--egress-deny CIDR` | An address or block the proxy never connects to, such as your site's other public addresses. Give it once per block, at most 200 times. |
+| `--public-address auto\|none\|IP` | The host's public address, which goes on the deny list. Default: `auto`. An `IP` must be a global one. Use `none` only for a host that has no public address. |
+| `--public-address-from NAME@IP` | Where `auto` asks. Default: `myip.opendns.com@208.67.222.222`. The `IP` must be global. It takes no port: the lookup uses port 53. |
+
+The host's own global addresses go on the deny list by themselves.
+
+With `auto`, the proxy sends one plain DNS question for `NAME` to that server,
+at start and every 5 minutes (every 30 s after a failure). The server sees
+the host's public address. No machine data is in the question. Until the
+first answer, `allowlist` creates get 503 `the host's public address is not
+known yet; see --public-address`. `GET /v1/health` shows
+`egress.publicAddress` as `known`, `unknown` or `none`.
+
+**Events.** `net.allowed` means allowed, not connected. It names the first
+address that passed, also when a later one answers. `net.denied` has a
+`reason`. `net.dropped` counts refused packets from the end of the wall
+check. `net.down` says that the host took the network away.
+
+**Budgets.** Each denied lookup and each allowed or denied connection is one
+record. A machine may make 1000 records at once, then 10 each second. Of
+those, 200 denials at once, then 1 each second. A machine that passes a
+limit is stopped. `GET /v1/machines/<id>` then shows state `failed` with the
+reason `policy violation: too many denied connections` or `policy violation:
+too many network records`. A machine may also hold 128 open connections. One
+that has ended counts until both ends have read its last bytes, for at most
+15 min.
+
+**Limits.**
+
+- If the proxy restarts, names under a `*.` rule lose their made-up
+  addresses. A program that kept one gets `literal-address` or
+  `sni-mismatch` until it looks the name up again.
+- If the guest cannot write `/etc/resolv.conf`, it says so on the guest's
+  console, and the machine has no DNS. The wall check does not catch this.
+  The machine can reach less, not more.
 
 The API listens on `127.0.0.1:7171`. Its token is in
 `/var/lib/sandpiper/token` (root only). Try it:

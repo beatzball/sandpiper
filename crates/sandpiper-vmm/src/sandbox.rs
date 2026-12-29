@@ -4,6 +4,9 @@
 //! unprivileged uid just before the guest starts, and runs under a seccomp
 //! filter that refuses the syscalls a VMM escape would reach for.
 //!
+//! The network namespace is a new, empty one. For a machine with a network it
+//! is instead one the caller made, holding the machine's tap.
+//!
 //! The process must start as root. Order:
 //!
 //! 1. [`enter`]: new namespaces and a fork. The child becomes PID 1 of the
@@ -16,13 +19,14 @@
 //!    `before_enter`.
 //! 4. `krun_start_enter` switches to the machine's uid, then opens
 //!    `/dev/kvm` (hence the private node owned by that uid) and starts the
-//!    guest.
+//!    guest. libkrun opens the tap, through `/dev/net/tun`, when the guest
+//!    starts its network driver.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 use sandpiper_seccomp::{Filter, errno};
@@ -84,6 +88,48 @@ fn mount(
     .map_err(|e| io::Error::other(format!("mount {}: {e}", dst.display())))
 }
 
+/// Make a private node for a character device, owned by the machine's uid:
+/// libkrun opens its devices after it has switched to that uid.
+fn device_node(path: &Path, device: libc::dev_t, uid: u32, gid: u32) -> io::Result<()> {
+    let path = c(path)?;
+    // SAFETY: mknod and chown on a path in our private tmpfs.
+    unsafe {
+        os(libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o600, device))?;
+        os(libc::chown(path.as_ptr(), uid, gid))?;
+    }
+    Ok(())
+}
+
+/// Refuse a descriptor that is not a network namespace, or is the caller's
+/// own, which is the host's.
+fn check_netns(ns: &fs::File) -> io::Result<()> {
+    // SAFETY: NS_GET_NSTYPE takes no argument.
+    if unsafe { libc::ioctl(ns.as_raw_fd(), libc::NS_GET_NSTYPE) } != libc::CLONE_NEWNET {
+        return Err(io::Error::other("--netns-fd is not a network namespace"));
+    }
+    let (given, own) = (ns.metadata()?, fs::metadata("/proc/self/ns/net")?);
+    if (given.dev(), given.ino()) == (own.dev(), own.ino()) {
+        return Err(io::Error::other(
+            "--netns-fd is the caller's own network namespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Fail unless this network namespace has the interface `name`. glibc looks
+/// with `SIOCGIFINDEX` on a datagram socket.
+pub fn require_tap(name: &CStr) -> io::Result<()> {
+    // SAFETY: a valid C string.
+    if unsafe { libc::if_nametoindex(name.as_ptr()) } == 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::other(format!(
+            "no tap {} in the machine's namespace: {e}",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
 /// Enter the sandbox. `disk` is the machine's disk image; inside, it is the
 /// only host file visible, at [`DISK`]. With `relay`, the caller holds the
 /// relay's listener at [`RELAY_FD`] and it stays open. Returns in the
@@ -91,6 +137,9 @@ fn mount(
 ///
 /// With `lifeline`, stdin is a pipe from the driver: when it closes, the
 /// supervisor kills the machine.
+///
+/// With `netns`, the sandbox joins that network namespace in place of a new
+/// one, and gets a `/dev/net/tun` node for the tap in it.
 ///
 /// The returned descriptor hangs up when the supervisor exits. Watching it
 /// is a courtesy for a well-behaved VMM; the supervisor's SIGKILL is what
@@ -102,7 +151,14 @@ pub fn enter(
     gid: u32,
     lifeline: bool,
     relay: bool,
+    netns: Option<fs::File>,
 ) -> io::Result<OwnedFd> {
+    // Before anything changes: a wrong descriptor must never leave the VMM in
+    // the host's namespace.
+    if let Some(ns) = &netns {
+        check_netns(ns)?;
+    }
+    let tap = netns.is_some();
     // libkrun loads its kernel library by name when the VM starts, which is
     // after the host filesystem is gone. Load it now; libkrun's own dlopen
     // then finds it already in the process.
@@ -120,14 +176,21 @@ pub fn enter(
     // SAFETY: unshare and fork with no threads running yet (called before
     // any thread is spawned), so the child is a full copy of this process.
     unsafe {
+        let new_net = if tap { 0 } else { libc::CLONE_NEWNET };
         os(libc::unshare(
             libc::CLONE_NEWNS
                 | libc::CLONE_NEWPID
-                | libc::CLONE_NEWNET
+                | new_net
                 | libc::CLONE_NEWIPC
                 | libc::CLONE_NEWUTS,
         ))
         .map_err(|e| io::Error::other(format!("unshare: {e}")))?;
+        // Before the fork, so the supervisor and the VMM are both inside. The
+        // descriptor closes at the end of this block: neither one holds it.
+        if let Some(ns) = netns {
+            os(libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET))
+                .map_err(|e| io::Error::other(format!("setns: {e}")))?;
+        }
         // The supervisor holds the write end of this pipe until it exits.
         // The child cannot use getppid() to see whether the supervisor is
         // still there: across a PID namespace it always reads 0.
@@ -200,17 +263,13 @@ pub fn enter(
     // libkrun opens /dev/kvm after it has switched to the machine's uid, so
     // the sandbox gets its own node for the same device, owned by that uid.
     // The host's node, and its `kvm` group, stay untouched.
-    let kvm = fs::metadata("/dev/kvm")?;
-    let kvm_node = c(&new_root.join("dev/kvm"))?;
-    // SAFETY: mknod and chown on a path in our private tmpfs.
-    unsafe {
-        use std::os::unix::fs::MetadataExt;
-        os(libc::mknod(
-            kvm_node.as_ptr(),
-            libc::S_IFCHR | 0o600,
-            kvm.rdev() as libc::dev_t,
-        ))?;
-        os(libc::chown(kvm_node.as_ptr(), uid, gid))?;
+    let kvm = fs::metadata("/dev/kvm")?.rdev();
+    device_node(&new_root.join("dev/kvm"), kvm as libc::dev_t, uid, gid)?;
+    // The same for the device that attaches to a tap (10:200 on every Linux).
+    if tap {
+        fs::create_dir(new_root.join("dev/net"))?;
+        let tun = libc::makedev(10, 200);
+        device_node(&new_root.join("dev/net/tun"), tun, uid, gid)?;
     }
     // The disk image alone, not its directory: the VMM can write into the
     // image (bounded by RLIMIT_FSIZE) but cannot make files on the host.
@@ -646,9 +705,35 @@ mod tests {
             libc::SYS_ioctl,
             libc::SYS_mmap,
             libc::SYS_setuid,
+            libc::SYS_openat,
         ] {
             assert_eq!(s(nr, 0), RET_ALLOW);
         }
         assert_eq!(s(libc::SYS_socket, libc::AF_UNIX as u64), RET_ALLOW);
+    }
+
+    #[test]
+    fn only_another_network_namespace_is_joined() {
+        let refused = |path: &str| {
+            let file = fs::File::open(path).unwrap();
+            check_netns(&file).unwrap_err().to_string()
+        };
+        assert_eq!(
+            refused("/proc/self/ns/net"),
+            "--netns-fd is the caller's own network namespace"
+        );
+        for other in ["/proc/self/ns/uts", "/dev/null"] {
+            assert_eq!(refused(other), "--netns-fd is not a network namespace");
+        }
+    }
+
+    #[test]
+    fn a_missing_tap_is_named() {
+        require_tap(c"lo").unwrap();
+        let err = require_tap(c"sp-none").unwrap_err().to_string();
+        assert!(
+            err.starts_with("no tap sp-none in the machine's namespace: "),
+            "{err}"
+        );
     }
 }

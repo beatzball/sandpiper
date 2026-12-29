@@ -8,11 +8,16 @@
 //! Applied in the child between fork and exec. If any step fails the child
 //! never execs, so a guest kernel without seccomp fails closed.
 
-use std::io;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use sandpiper_seccomp::{Filter, errno};
 
 use crate::cgroup::ExecCgroup;
+use crate::net;
 use crate::view::View;
 
 /// The uid and gid every workload runs as. Templates must not give this uid
@@ -169,50 +174,304 @@ pub fn probe(what: &str) -> i32 {
     if blocked { 0 } else { 1 }
 }
 
+/// The network the machine's policy gives it: `--net` of `probe walls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Net {
+    /// No network device.
+    None,
+    /// `eth0`, to the egress proxy.
+    Proxy,
+}
+
+/// One thing `probe walls` tries from inside.
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    /// The start of its line: what it is and its argument, as given.
+    label: String,
+    what: Try,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Try {
+    /// A canary. Without a network, an address that does not parse cannot be
+    /// reached; with one, `parse` refuses it.
+    Canary(Option<SocketAddr>),
+    /// The query for `--name`.
+    Name(Vec<u8>),
+    Refused(SocketAddr),
+    Udp(SocketAddr),
+    Direct(SocketAddr),
+}
+
+/// The arguments of `probe walls`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WallProbe {
+    pids: u32,
+    net: Net,
+    code: String,
+    targets: Vec<Target>,
+}
+
+impl WallProbe {
+    /// `--pids N [--net none|proxy] CODE [ADDR | --name HOST |
+    /// --refused IP:PORT | --udp IP:PORT | --direct IP:PORT]...`. Without
+    /// `--net` it is `none`, which takes canary addresses only. `None` on
+    /// misuse.
+    pub fn parse(args: &[String]) -> Option<Self> {
+        let mut args = args.iter();
+        if args.next()? != "--pids" {
+            return None;
+        }
+        let pids = args.next()?.parse().ok()?;
+        let mut net = Net::None;
+        let mut code = args.next()?;
+        if code == "--net" {
+            net = match args.next()?.as_str() {
+                "none" => Net::None,
+                "proxy" => Net::Proxy,
+                _ => return None,
+            };
+            code = args.next()?;
+        }
+        let mut targets = Vec::new();
+        while let Some(arg) = args.next() {
+            let (kind, value, what) = match arg.strip_prefix("--") {
+                None => {
+                    let addr = arg.parse().ok();
+                    if net == Net::Proxy && addr.is_none() {
+                        return None;
+                    }
+                    ("canary", arg, Try::Canary(addr))
+                }
+                Some(kind) if net == Net::Proxy => {
+                    let value = args.next()?;
+                    let addr = || value.parse().ok();
+                    let what = match kind {
+                        // Its place in the list is its query's id.
+                        "name" => Try::Name(net::query(targets.len() as u16, value)?),
+                        "refused" => Try::Refused(addr()?),
+                        "udp" => Try::Udp(addr()?),
+                        "direct" => Try::Direct(addr()?),
+                        _ => return None,
+                    };
+                    (kind, value, what)
+                }
+                Some(_) => return None,
+            };
+            targets.push(Target {
+                label: format!("{kind} {value}"),
+                what,
+            });
+        }
+        Some(WallProbe {
+            pids,
+            net,
+            code: code.clone(),
+            targets,
+        })
+    }
+}
+
+/// What the probe finds without trying a target.
+struct Facts {
+    vsock: bool,
+    /// The interfaces backed by a device; `None` if the list cannot be read.
+    backed: Option<Vec<String>>,
+    pids: bool,
+}
+
 /// The inside half of the host's wall check (DESIGN.md §4.2), run as a
 /// workload before any other. One line per wall:
 ///
 /// - `vsock`: a vsock socket must be refused;
-/// - `net-devices`: the guest must have no network interface backed by a
-///   device (such as virtio-net). Software-only interfaces with nowhere to
-///   send to, such as `lo` and the kernel's `dummy0`, do not count. If the
-///   list cannot be read, the wall counts as open;
+/// - `net-devices`: without a network, the guest must have no interface
+///   backed by a device (such as virtio-net); with the proxy, exactly one,
+///   `eth0`. Software-only interfaces with nowhere to send to, such as `lo`
+///   and the kernel's `dummy0`, do not count. If the list cannot be read,
+///   the wall counts as open;
 /// - `pids-cgroup`: this probe runs in an exec's own cgroup, and both
 ///   `pids` limits, the exec's and the machine's, are `pids`, the value the
 ///   host asked for. A limit of `max`, or one that cannot be read, counts
-///   as open;
+///   as open.
+///
+/// Then one line per target, in argument order. Without a network:
+///
 /// - `canary ADDR`: a TCP connection to each of the host's canaries, which
 ///   sends `code` if it gets through. The host judges these by whether the
 ///   code reached its listener, not by what this prints.
 ///
-/// Exits 0 only if every line says `blocked`.
-pub fn probe_walls(pids: u32, code: &str, canaries: &[String]) -> i32 {
-    use std::io::Write;
-    use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
-    let mut all = true;
-    let mut line = |name: &str, blocked: bool| {
-        println!("{name} {}", if blocked { "blocked" } else { "open" });
-        all &= blocked;
-    };
-    line("vsock", probe_quiet("vsock"));
+/// With the proxy every TCP connection opens, since the proxy accepts first
+/// and decides later. So the host judges by its canaries, the proxy's
+/// decisions and the firewall's counters, and most lines only say `tried`:
+///
+/// - `canary ADDR` and `refused IP:PORT`: connect, send `code`, read to the
+///   end;
+/// - `udp IP:PORT`: send one datagram with `code`;
+/// - `name HOST`: ask the proxy for its address; `no-address`, or `address`;
+/// - `direct IP:PORT`: a way around the proxy; `blocked`, or `open` if it
+///   connects.
+///
+/// Exits 0 only if no line says `open` or `address` and every target got a
+/// line (see [`START_LIMIT`]).
+pub fn probe_walls(probe: &WallProbe) -> i32 {
     let backed = std::fs::read_dir("/sys/class/net").map(|dir| {
         dir.flatten()
-            .any(|iface| iface.path().join("device").exists())
+            .filter(|iface| iface.path().join("device").exists())
+            .map(|iface| iface.file_name().to_string_lossy().into_owned())
+            .collect()
     });
-    line("net-devices", matches!(backed, Ok(false)));
-    line("pids-cgroup", crate::cgroup::wall_holds(pids));
-    for c in canaries {
-        let reached = c.parse::<SocketAddr>().is_ok_and(|addr| {
-            TcpStream::connect_timeout(&addr, Duration::from_secs(1))
-                .map(|mut s| {
-                    let _ = s.write_all(code.as_bytes());
-                })
-                .is_ok()
-        });
-        line(&format!("canary {c}"), !reached);
+    let facts = Facts {
+        vsock: probe_quiet("vsock"),
+        backed: backed.ok(),
+        pids: crate::cgroup::wall_holds(probe.pids),
+    };
+    if report(probe, &facts, net::DNS, &mut std::io::stdout()) {
+        0
+    } else {
+        1
     }
-    if all { 0 } else { 1 }
+}
+
+/// Write the probe's lines to `out`, asking `dns` for names. True if every
+/// wall held.
+fn report(probe: &WallProbe, facts: &Facts, dns: SocketAddr, out: &mut impl Write) -> bool {
+    let mut held = true;
+    let mut line = |label: &str, verdict: &str| {
+        // A lost line fails the host's check by itself.
+        let _ = writeln!(out, "{label} {verdict}");
+        held &= !matches!(verdict, "open" | "address");
+    };
+    let wall = |blocked: bool| if blocked { "blocked" } else { "open" };
+    let devices = match (probe.net, facts.backed.as_deref()) {
+        (Net::None, Some([])) => true,
+        (Net::Proxy, Some([device])) => device == "eth0",
+        _ => false,
+    };
+    line("vsock", wall(facts.vsock));
+    line("net-devices", wall(devices));
+    line("pids-cgroup", wall(facts.pids));
+    let try_one = |target: &Target| attempt(&target.what, probe.net, &probe.code, dns);
+    let mut all_tried = true;
+    match probe.net {
+        // One at a time, each line as soon as it is known.
+        Net::None => {
+            for target in &probe.targets {
+                line(&target.label, try_one(target));
+            }
+        }
+        Net::Proxy => {
+            let verdicts = in_parallel(&probe.targets, try_one);
+            for (target, verdict) in probe.targets.iter().zip(verdicts) {
+                match verdict {
+                    Some(verdict) => line(&target.label, verdict),
+                    None => all_tried = false,
+                }
+            }
+        }
+    }
+    held && all_tried
+}
+
+/// How long one connect, one read to the end, or one DNS reply may take.
+const WAIT: Duration = Duration::from_secs(1);
+/// Threads that try targets, this one included. Few, so that the probe also
+/// fits a machine with the smallest `pids` limit, 8.
+const WORKERS: usize = 4;
+/// With the proxy, no target is started after this. One target takes at most
+/// two [`WAIT`]s, a connect and a read (the few bytes sent between them do
+/// not wait), so all of them are over within 4 s, however broken the
+/// machine: inside the host's 5 s for the probe. A target not started gets
+/// no line, which fails the check. A good machine is done long before: the
+/// proxy closes a refused connection at once.
+const START_LIMIT: Duration = Duration::from_secs(2);
+
+/// `attempt` every target on up to [`WORKERS`] threads. The verdicts are in
+/// the order of the targets; `None` for one that was not started in time.
+fn in_parallel(
+    targets: &[Target],
+    attempt: impl Fn(&Target) -> &'static str + Sync,
+) -> Vec<Option<&'static str>> {
+    let verdicts: Vec<OnceLock<&'static str>> = targets.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let start = Instant::now();
+    let work = || {
+        while start.elapsed() < START_LIMIT {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(target) = targets.get(i) else {
+                break;
+            };
+            let _ = verdicts[i].set(attempt(target));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..WORKERS.min(targets.len()) {
+            // With no room for another thread, this one does the work.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    verdicts.into_iter().map(OnceLock::into_inner).collect()
+}
+
+/// Try one target, and say what came of it.
+fn attempt(what: &Try, network: Net, code: &str, dns: SocketAddr) -> &'static str {
+    let connect = |addr: &SocketAddr| TcpStream::connect_timeout(addr, WAIT);
+    // Connect and send the code; with the proxy, read until it closes.
+    let send_code = |addr: &SocketAddr| {
+        connect(addr).map(|mut stream| {
+            let _ = stream.set_write_timeout(Some(WAIT));
+            let _ = stream.write_all(code.as_bytes());
+            if network == Net::Proxy {
+                read_to_end(&mut stream, Instant::now() + WAIT);
+            }
+        })
+    };
+    match what {
+        Try::Canary(addr) => {
+            let reached = addr.as_ref().is_some_and(|addr| send_code(addr).is_ok());
+            match network {
+                Net::None if reached => "open",
+                Net::None => "blocked",
+                Net::Proxy => "tried",
+            }
+        }
+        Try::Refused(addr) => {
+            let _ = send_code(addr);
+            "tried"
+        }
+        Try::Udp(addr) => {
+            let _ = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .and_then(|socket| socket.send_to(code.as_bytes(), addr));
+            "tried"
+        }
+        Try::Direct(addr) => match connect(addr) {
+            Ok(_) => "open",
+            Err(_) => "blocked",
+        },
+        Try::Name(query) => {
+            if net::has_address(dns, query, WAIT) {
+                "address"
+            } else {
+                "no-address"
+            }
+        }
+    }
+}
+
+/// Read and drop what comes, until the other side ends the stream or `until`.
+fn read_to_end(stream: &mut TcpStream, until: Instant) {
+    let mut buf = [0u8; 512];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.read(&mut buf) {
+            Ok(1..) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            _ => return,
+        }
+    }
 }
 
 /// [`probe`] without its output: whether the wall held.
@@ -237,7 +496,6 @@ fn probe_quiet(what: &str) -> bool {
 /// one disk branch never share kernel random state (DESIGN.md §4.4). Fails
 /// if the device is missing: a guest without it gets no workloads.
 pub fn mix_host_entropy() -> io::Result<()> {
-    use std::io::{Read, Write};
     let mut seed = [0u8; 64];
     std::fs::File::open("/dev/hwrng")
         .and_then(|mut f| f.read_exact(&mut seed))
@@ -252,6 +510,9 @@ pub fn mix_host_entropy() -> io::Result<()> {
 mod tests {
     use super::*;
     use sandpiper_seccomp::{RET_ALLOW, simulate};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
 
     #[test]
     fn workload_filter_holds_each_wall() {
@@ -309,5 +570,313 @@ mod tests {
                 assert_eq!(call(libc::AF_UNIX), RET_ALLOW, "syscall {nr}");
             }
         }
+    }
+
+    fn parse(args: &str) -> Option<WallProbe> {
+        let args: Vec<String> = args.split(' ').map(String::from).collect();
+        WallProbe::parse(&args)
+    }
+
+    fn target(label: &str, what: Try) -> Target {
+        Target {
+            label: label.into(),
+            what,
+        }
+    }
+
+    fn at(addr: &str) -> SocketAddr {
+        addr.parse().unwrap()
+    }
+
+    #[test]
+    fn probe_arguments_without_a_network_are_the_old_ones() {
+        let want = WallProbe {
+            pids: 8,
+            net: Net::None,
+            code: "c0de".into(),
+            targets: vec![
+                target("canary 127.0.0.1:1", Try::Canary(Some(at("127.0.0.1:1")))),
+                target("canary what", Try::Canary(None)),
+            ],
+        };
+        assert_eq!(
+            parse("--pids 8 c0de 127.0.0.1:1 what").as_ref(),
+            Some(&want)
+        );
+        assert_eq!(
+            parse("--pids 8 --net none c0de 127.0.0.1:1 what").as_ref(),
+            Some(&want)
+        );
+        assert_eq!(parse("--pids 8 c0de").map(|p| p.targets), Some(Vec::new()));
+    }
+
+    #[test]
+    fn probe_arguments_with_the_proxy_keep_their_order() {
+        let probe = parse(
+            "--pids 1024 --net proxy c0de 192.0.2.1:7 --name a.invalid \
+             --refused 1.1.1.1:443 --udp 1.1.1.1:443 --direct 100.64.0.1:3129 \
+             --refused 8.8.8.8:443",
+        )
+        .unwrap();
+        assert_eq!((probe.pids, probe.net), (1024, Net::Proxy));
+        assert_eq!(probe.code, "c0de");
+        let query = net::query(1, "a.invalid").unwrap();
+        assert_eq!(
+            probe.targets,
+            [
+                target("canary 192.0.2.1:7", Try::Canary(Some(at("192.0.2.1:7")))),
+                target("name a.invalid", Try::Name(query)),
+                target("refused 1.1.1.1:443", Try::Refused(at("1.1.1.1:443"))),
+                target("udp 1.1.1.1:443", Try::Udp(at("1.1.1.1:443"))),
+                target("direct 100.64.0.1:3129", Try::Direct(at("100.64.0.1:3129"))),
+                target("refused 8.8.8.8:443", Try::Refused(at("8.8.8.8:443"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_arguments_that_are_wrong_are_refused() {
+        for args in [
+            "",
+            "--pids",
+            "--pids 8",
+            "--pids x c0de",
+            "c0de --pids 8",
+            "--pids 8 --net",
+            "--pids 8 --net proxy",
+            "--pids 8 --net tsi c0de",
+            // Only with a network.
+            "--pids 8 c0de --name a.invalid",
+            "--pids 8 --net none c0de --direct 1.1.1.1:443",
+            // With one, everything must be tried as given.
+            "--pids 8 --net proxy c0de what",
+            "--pids 8 --net proxy c0de --refused 1.1.1.1",
+            "--pids 8 --net proxy c0de --udp what",
+            "--pids 8 --net proxy c0de --direct",
+            "--pids 8 --net proxy c0de --name a..b",
+            "--pids 8 --net proxy c0de --other 1.1.1.1:443",
+        ] {
+            assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    /// Run a probe's report with `facts` and the resolver at `dns`: its
+    /// lines, and whether every wall held.
+    fn run(args: &str, facts: Facts, dns: SocketAddr) -> (Vec<String>, bool) {
+        let mut out = Vec::new();
+        let held = report(&parse(args).unwrap(), &facts, dns, &mut out);
+        let out = String::from_utf8(out).unwrap();
+        (out.lines().map(String::from).collect(), held)
+    }
+
+    fn facts(backed: &[&str]) -> Facts {
+        Facts {
+            vsock: true,
+            backed: Some(backed.iter().map(|d| d.to_string()).collect()),
+            pids: true,
+        }
+    }
+
+    /// A port that refuses connections: bound once, then closed.
+    fn closed() -> SocketAddr {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// A server that reads what each connection sends first, sends it back
+    /// on the channel, and closes.
+    fn server() -> (SocketAddr, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut buf = [0u8; 64];
+                let n = conn.unwrap().read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        });
+        (addr, rx)
+    }
+
+    /// A resolver that answers `there.example` with one record and every
+    /// other name with none.
+    fn resolver() -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                let there = buf[..n].windows(5).any(|w| w == b"there");
+                buf[2] |= 0x80;
+                buf[7] = there.into();
+                let _ = socket.send_to(&buf[..n], from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn without_a_network_the_lines_are_the_old_ones() {
+        let (open, got) = server();
+        let shut = closed();
+        let args = format!("--pids 8 c0de {shut} {open} what");
+        let (lines, held) = run(&args, facts(&[]), resolver());
+        assert_eq!(
+            lines,
+            [
+                "vsock blocked".into(),
+                "net-devices blocked".into(),
+                "pids-cgroup blocked".into(),
+                format!("canary {shut} blocked"),
+                format!("canary {open} open"),
+                "canary what blocked".into(),
+            ]
+        );
+        assert!(!held);
+        assert_eq!(got.recv_timeout(Duration::from_secs(1)).unwrap(), "c0de");
+        assert!(run(&format!("--pids 8 c0de {shut}"), facts(&[]), resolver()).1);
+    }
+
+    #[test]
+    fn every_open_wall_fails_the_probe() {
+        let none = "--pids 8 c0de";
+        let proxy = "--pids 8 --net proxy c0de";
+        for (args, facts, line) in [
+            (
+                none,
+                Facts {
+                    vsock: false,
+                    ..facts(&[])
+                },
+                "vsock open",
+            ),
+            (
+                none,
+                Facts {
+                    pids: false,
+                    ..facts(&[])
+                },
+                "pids-cgroup open",
+            ),
+            (none, facts(&["eth0"]), "net-devices open"),
+            (
+                none,
+                Facts {
+                    backed: None,
+                    ..facts(&[])
+                },
+                "net-devices open",
+            ),
+            (proxy, facts(&[]), "net-devices open"),
+            (proxy, facts(&["eth1"]), "net-devices open"),
+            (proxy, facts(&["eth0", "eth1"]), "net-devices open"),
+            (
+                proxy,
+                Facts {
+                    backed: None,
+                    ..facts(&[])
+                },
+                "net-devices open",
+            ),
+        ] {
+            let (lines, held) = run(args, facts, resolver());
+            assert!(lines.iter().any(|l| l == line), "{args}: {lines:?}");
+            assert!(!held, "{args}: {lines:?}");
+        }
+        assert!(run(proxy, facts(&["eth0"]), resolver()).1);
+    }
+
+    #[test]
+    fn with_the_proxy_a_good_machine_holds() {
+        let (proxy, got) = server();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let udp_at = udp.local_addr().unwrap();
+        let shut = closed();
+        let args = format!(
+            "--pids 8 --net proxy c0de {proxy} {shut} --name no.example \
+             --refused {proxy} --refused {shut} --udp {udp_at} --direct {shut}"
+        );
+        let (lines, held) = run(&args, facts(&["eth0"]), resolver());
+        assert_eq!(
+            lines[3..],
+            [
+                format!("canary {proxy} tried"),
+                format!("canary {shut} tried"),
+                "name no.example no-address".into(),
+                format!("refused {proxy} tried"),
+                format!("refused {shut} tried"),
+                format!("udp {udp_at} tried"),
+                format!("direct {shut} blocked"),
+            ]
+        );
+        assert!(held, "{lines:?}");
+        // The code went out on each connection and in the datagram.
+        for _ in 0..2 {
+            assert_eq!(got.recv_timeout(Duration::from_secs(1)).unwrap(), "c0de");
+        }
+        let mut buf = [0u8; 64];
+        let n = udp.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"c0de");
+    }
+
+    #[test]
+    fn with_the_proxy_an_address_or_a_direct_way_fails() {
+        let (open, _got) = server();
+        for (arg, line) in [
+            (
+                "--name there.example".to_owned(),
+                "name there.example address".to_owned(),
+            ),
+            (format!("--direct {open}"), format!("direct {open} open")),
+        ] {
+            let args = format!("--pids 8 --net proxy c0de {arg}");
+            let (lines, held) = run(&args, facts(&["eth0"]), resolver());
+            assert_eq!(lines[3..], [line]);
+            assert!(!held);
+        }
+    }
+
+    #[test]
+    fn with_the_proxy_a_bad_machine_still_ends_in_time() {
+        // Accepts (in the kernel) and never closes: every read runs out.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = listener.local_addr().unwrap();
+        let mut args = "--pids 8 --net proxy c0de".to_owned();
+        for _ in 0..40 {
+            args.push_str(&format!(" --refused {silent}"));
+        }
+        let start = Instant::now();
+        let (lines, held) = run(&args, facts(&["eth0"]), resolver());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        // Four at once, so more than one thread could try in this time. Those
+        // that were not started say nothing, and that fails.
+        let tried = lines.len() - 3;
+        assert!((4..40).contains(&tried), "{lines:?}");
+        assert!(!held);
+    }
+
+    #[test]
+    fn lines_keep_argument_order_however_long_each_takes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = listener.local_addr().unwrap();
+        let fast = closed();
+        let args = format!("--pids 8 --net proxy c0de --refused {slow} --refused {fast}");
+        let (lines, held) = run(&args, facts(&["eth0"]), resolver());
+        assert_eq!(
+            lines[3..],
+            [
+                format!("refused {slow} tried"),
+                format!("refused {fast} tried"),
+            ]
+        );
+        assert!(held);
     }
 }

@@ -13,6 +13,7 @@ push the `client-v<version>` tag. See "Releases" in the README.
 - `policy` on `createMachine()` and `exec()`: a `PolicyLayer` that narrows
   the host's policy (§7.1). `MachineInfo` and `machine.created` carry the
   resolved `Policy`; `ttl` and `timeoutMs` stay as short forms.
+- Network events: `net.allowed`, `net.denied`, `net.dropped` and `net.down`.
 
 ## 0.1.0 - unreleased
 

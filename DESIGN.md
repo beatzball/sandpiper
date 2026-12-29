@@ -156,7 +156,10 @@ plane over mutual TLS.
   lands in the sandboxed process, not in root.
 - **Network:** on Linux, one tap device (libkrun's `krun_add_net_tap`) in its
   own network namespace per machine, wired only to the egress proxy (§7.3).
-  A machine with `egress: 'none'` gets no network device at all. libkrun's implicit
+  A machine with `egress: 'none'` gets no network device at all. For an
+  `allowlist` machine the host agent makes the namespace, its tap, its firewall
+  rules and the proxy's two sockets before the VMM starts, and the VMM joins
+  it. So no VMM code runs without the rules. libkrun's implicit
   socket-forwarding networking (TSI, which lets the guest open sockets *as the
   host process*) is **disabled** on every production host.
 - **Warm pool:** N booted, idle machines per popular template, one process
@@ -164,9 +167,17 @@ plane over mutual TLS.
 - Runs the **egress proxy** for its machines (§7.3, §8), as its own
   unprivileged user with a seccomp filter, never as root. The proxy holds
   every real key and CA key for the host, so it has per-machine connection
-  and rate limits, and its parsers are fuzzed. The host agent opens the
-  proxy's listening socket inside each machine's network namespace and passes
-  it to the proxy, so the proxy needs no privilege to enter namespaces.
+  and rate limits, and its parsers are fuzzed. Its sockets have small, fixed
+  buffers, and its memory limit grows with the number of machines that the
+  host takes, so one machine's connections cannot use up the memory that all
+  share. The host agent opens the
+  proxy's two sockets (TCP and DNS) inside each machine's network namespace
+  and passes them to the proxy, so the proxy needs no privilege to enter
+  namespaces. A proxy that dies is started again and gets every machine's
+  sockets again. Open connections break; new ones work. The made-up addresses
+  (§7.3) of names under a `*.` rule are lost, so a client that still holds one
+  gets `literal-address` or `sni-mismatch` until it looks the name up again.
+  A machine that is in its wall check at that moment fails its create.
 - Enforces CPU, memory, disk and wall-clock limits from outside the guest
   (cgroups on Linux). Host cgroups see only VMM threads, not guest processes,
   so the policy's `pids` limit is enforced **inside** the guest by the guest
@@ -186,11 +197,13 @@ plane over mutual TLS.
   - **Inside probes, as the workload uid:** a direct connection to each of a
     set of **canary listeners** the host agent runs (outside the machine's
     namespace, on the host, on a LAN-facing address, and one inside the VMM
-    process's own network namespace, which catches TSI), and a
+    process's own network namespace, which catches TSI on an `egress: 'none'`
+    machine), and a
     `socket(AF_VSOCK, …)` call, which must be refused. A probe fails if any
     connection **reaches a canary**, judged on the host side, never from what
     the guest reports. Three inside results are reported by the guest agent
-    itself: the vsock refusal, "no device-backed network interface", and the
+    itself: the vsock refusal, "no device-backed network interface" (only
+    `eth0` on an `allowlist` machine), and the
     `pids` cgroup (the probe runs in its exec's own guest cgroup, and both
     limits, the exec's and the one the machine's execs share, are the value
     the host asked for). They trust the platform's own agent (a trusted
@@ -201,13 +214,27 @@ plane over mutual TLS.
     time.
   - **Outside checks:** the machine's namespace, tap (if any), cgroup and
     TSI setting are the ones its policy asks for. sandpiper keeps its
-    firewall rules in its own nftables table and compares a hash of it.
+    firewall rules in its own nftables table and compares a hash of it. An
+    `allowlist` machine's namespace has a table of its own, compared too.
+  - **The way to the proxy**, for an `allowlist` machine. The probe looks up a
+    name that no policy can allow, connects to addresses the proxy must
+    refuse, sends a UDP packet, and connects to the proxy's port directly. The
+    name gets no address, the proxy reports each refusal, the firewall counts
+    the UDP packet, and the direct connection is refused. TSI shows here: the
+    redirect takes the connection to the canary in the namespace, so the check
+    fails with `direct 100.64.0.1:3129 is open inside the guest`. The proxy
+    also says that its own address rule refuses each address. The check tries
+    the public address and up to eight deny list entries, which proves that
+    the proxy holds the list. With no global entry to try, it is not proven.
   - **Again at hand-out.** A warm machine is checked at boot, before its
     caller's policy is known. The policy-specific outside checks run again
     when it is handed out.
-  - **On a timer.** The host agent re-checks its nftables table hash. If
-    another program changed or flushed it, the host stops starting machines,
-    takes down the network links of running machines, and raises an alert.
+  - **On a timer.** The host agent re-checks its nftables table hash, and each
+    `allowlist` machine's table, every 10 s. If another program changed or
+    flushed the host's table, the host stops starting machines, takes down the
+    network links of running machines for good, and raises an alert. One
+    failed read of the table counts as a change. A machine whose own table
+    changed loses its link and is `failed`.
   - **Upgrades drain the host.** Proxy CA keys live only in memory (§8), so
     the host agent is upgraded only after its machines are moved or stopped.
 
@@ -502,25 +529,35 @@ operator — is listed in `docs/threats.md`.
 ### 7.3 Network (Linux hosts)
 
 - Each machine's only route out is the host's **egress proxy**, keyed by the
-  machine's tap interface, so one proxy per host serves all machines safely.
-  No route to other machines, the host, the LAN or cloud metadata.
+  sockets in the machine's own namespace (§4.2), so one proxy per host serves
+  all machines safely. No route to other machines, the host, the LAN or cloud
+  metadata.
 - **The proxy resolves names itself** and connects to the address it resolved.
   It connects only to addresses that are **globally reachable** according to
   the IANA special-purpose address registries. This is an allow rule, not a
   list of refused ranges, so private, loopback, link-local, carrier-grade NAT,
   benchmark, reserved and metadata addresses are all refused, including when
   written inside IPv6 forms (IPv4-mapped, NAT64, 6to4, Teredo). DNS rebinding
-  and literal-IP requests go nowhere.
+  and literal-IP requests go nowhere. The host firewall holds the proxy's own
+  user to the same rule, except for its DNS resolver, so a bug in the proxy's
+  check still does not reach the LAN.
 - **The proxy connects upstream on IPv4 only** until IPv6 is designed.
 - **An operator deny list** adds addresses that are public but still inside:
   at least the host's and the site's own public addresses, and the control
-  plane's and edge proxy's addresses, which the control plane adds itself.
+  plane's and edge proxy's addresses, which the control plane adds itself
+  (from M3 and M4). The host agent adds the host's own global addresses, and
+  Azure's platform address `168.63.129.16` is always on the list.
   Machines therefore cannot reach services served by this platform's own edge
   proxy. On a home network, a request to the
   site's own public IP can loop back through the router into the LAN (hairpin
   NAT), and the global-address rule cannot see that. A home WAN address
-  changes, so the host agent looks up its own public address on a timer and
-  updates the list; the wall check probes it.
+  changes, so the proxy looks up the host's public address with one DNS query,
+  at start and every 5 minutes, and the host agent updates the list; the wall
+  check probes it. No `allowlist` machine starts until an address is known.
+- **TLS only.** Every connection must start with a TLS ClientHello that names
+  (SNI) an allowed host. Plain HTTP, SSH and other protocols are refused.
+  Until intercepted mode exists (M2 part 3), every rule is opaque, and a rule
+  with `methods` or `pathPrefix` is refused.
 - Two TLS modes, chosen per rule:
   - **Intercepted** — required for any rule with `methods` or `pathPrefix`,
     and for secret grants. The proxy terminates TLS, requires the HTTP
@@ -532,13 +569,19 @@ operator — is listed in `docs/threats.md`.
     (CDNs) a client can reach other sites behind the same address (domain
     fronting). Opaque rules are allowed only where that is acceptable, and the
     guarantee is stated as "connections to this SNI", nothing more.
-- DNS from the guest is answered only by the proxy. The proxy checks a name
-  against the machine's rules **before** it asks any upstream resolver;
-  blocked names get no answer and are never sent upstream. Other UDP, ICMP and IPv6 are dropped (IPv6 may be added later).
+- DNS from the guest is answered only by the proxy. For an allowed name it
+  answers with a made-up address from `198.18.0.0/15`, and asks no one. The
+  proxy asks its upstream resolver only when the guest connects and the
+  ClientHello has passed the rules. A denied name gets no address (NXDOMAIN)
+  and is never sent upstream. Other UDP, ICMP and IPv6 are dropped (IPv6 may
+  be added later) and counted.
 - `egress: 'none'` means the machine gets no network device (§4.2). The host
   firewall is the second layer, for the case where a device is attached by
   mistake.
-- Every allowed and denied connection is an audit record.
+- Every allowed and denied connection is an audit record, and so is a denied
+  lookup. `net.allowed` means allowed, not connected. It names the first
+  address that passed, also when a later one answers. Dropped packets are
+  counted in `net.dropped`, from the end of the wall check.
 - **Starter presets.** The platform ships reviewed, named presets for common
   work: package registries, source hosts, model APIs. A machine must name a
   preset to use it; no pool turns one on by default, and the parent policy
@@ -554,7 +597,9 @@ operator — is listed in `docs/threats.md`.
   rule would widen a parent. Host names come from the guest, so control
   characters are escaped before printing.
 - **Limits, stated plainly:**
-  - **Domain fronting** on opaque rules (above).
+  - **Domain fronting** on opaque rules (above). A ClientHello with Encrypted
+    Client Hello (ECH) is judged by its visible SNI, which may not be the name
+    inside. Browsers send dummy ECH, so the proxy does not refuse it.
   - **Any allowed host that stores what it is sent is a way out.** Source
     hosts, registries and model APIs all accept data. An allowlist limits
     where data can go, not whether it can leave.
@@ -928,7 +973,7 @@ locally).
 |---|---|---|
 | **M0** | **On the Mac.** `sandpiper-vmm` boots an arm64 Linux rootfs with libkrun. The guest agent binds vsock; the host connects, sends one `exec`, gets stdout, stderr and exit code back; the machine is destroyed. Wire format fixed. | `hello` comes back over vsock in < 1 s from process start, repeatably. |
 | **M1** | **On a Linux KVM box.** Host agent + thin control API, one host, one prebuilt **trusted** template on a block image, built for the box's architecture. `create/exec/destroy`, stdin, output caps, TTLs. Sandboxed VMM processes, cgroup limits, TSI off, **`egress: none`: no network device, host firewall as second layer** (§7.3), workloads as an unprivileged uid with `AF_VSOCK` refused, wall checks with canaries (§4.2). Fuzzed guest frame decoder in the VMM process, fresh entropy seed per boot, hardened host (§12). Event log with replay. TS client. | Litro `run-code` works end to end in the playground; a machine cannot reach the LAN or internet; a VMM started with TSI on, or with a network device on an `egress: none` machine, is marked `failed` by the wall check. |
-| **M2** | Policy language and compiler (§7.1), in-guest confinement, egress proxy with allow-list, DNS/IP rules and a CA per machine for intercepted rules, starter presets and blocked-hosts view (§7.3, §8). Wall check adds proxy probes: a denied name gets no answer, a literal IP and each refused range are refused, a direct connection that skips the proxy is dropped. Fuzzed proxy parsers. Work out as git objects (§11.3). Signed host releases (§12). | A test per M1 and M2 row of `docs/threats.md` shows its stated result: **Blocked** attacks fail, **Kept inside** attacks affect nothing outside their machine, **Narrowed** attacks stay within their stated limit, and every attempt appears in the log. |
+| **M2** | Policy language and compiler (§7.1), in-guest confinement, egress proxy with allow-list, DNS/IP rules and a CA per machine for intercepted rules, starter presets and blocked-hosts view (§7.3, §8). Wall check adds proxy probes: a denied name gets no address, a literal IP and each refused range are refused, a direct connection that skips the proxy is dropped. Fuzzed proxy parsers. Work out as git objects (§11.3). Signed host releases (§12). | A test per M1 and M2 row of `docs/threats.md` shows its stated result: **Blocked** attacks fail, **Kept inside** attacks affect nothing outside their machine, **Narrowed** attacks stay within their stated limit, and every attempt appears in the log. |
 | **M3** | Secrets via placeholders and the credential-call deny list (§8), audit chain + seals + off-host checkpoints (§9), disk snapshots and restore (§10). Template builds from OCI/Dockerfile, run inside untrusted machines; signed templates (§12). | An agent calls a paid API with a key it never receives; audit verifies offline. |
 | **M3.5** | **Dev box** (§11.5): box lifecycle and time limits, PTY and `sandpiper shell` with the terminal filter, stop and start through disk snapshots, code in as a bundle, `devbox` scope, `Bearer` grants, presets for coding agents. | A scripted PTY session brings code in, runs Claude Code with a placeholder key, stops, starts, and runs it again; a second `start` while running is refused; a search of the box's snapshot finds no real key; the proxy log shows the key injected and no probes; max age destroys the box; each M3.5 row of `docs/threats.md` has a test. |
 | **M4** | Service mode on a separate host: persistent volumes, edge proxy with registered domains, deploy with health-checked swap, restart on crash, promotion. | A Litro app is served on its own domain from this platform. |

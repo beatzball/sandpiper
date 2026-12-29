@@ -8,14 +8,17 @@ repository.workspace = true
 publish = false
 
 [features]
-# Test builds only: SANDPIPER_BREAK_WALL=tsi|net starts every machine with
-# that wall open, to show the wall check catches it. Needs the VMM built
-# with its own `wall-tests` feature.
+# Test builds only: SANDPIPER_BREAK_WALL=tsi|net|redirect|rules starts every
+# machine with that wall open, to show the wall check catches it. `redirect`
+# and `rules` are walls of an allowlist machine's namespace. Needs the VMM
+# built with its own `wall-tests` feature.
 wall-tests = []
 
 [dependencies]
 sandpiper-policy.workspace = true
 sandpiper-proto.workspace = true
+# The egress proxy's library: its control channel and address table.
+sandpiper-proxy = { path = "../sandpiper-proxy" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
