@@ -649,6 +649,7 @@ impl Manager {
             None => Proxy::without_resolver(),
             Some(resolver) => Proxy::start(
                 crate::proxy::Config {
+                    max_machines: self.cfg.max_machines,
                     binary: self.cfg.proxy.clone(),
                     resolver,
                     deny: given.clone(),
@@ -2273,6 +2274,8 @@ mod record {
     /// The most decisions that wait for one machine's wall check, which asks
     /// for about 30.
     pub const PROBE_QUEUE: usize = 256;
+    /// The wall check retains what it drains. Bound its history as well.
+    const MAX_PROBE_DECISIONS: usize = 2 * PROBE_QUEUE;
     /// The most bytes of a host name in an event.
     const MAX_HOST: usize = 253;
 
@@ -2324,7 +2327,7 @@ mod record {
         queue: mpsc::SyncSender<Item>,
         records: Arc<Records>,
         /// To the machine's wall check, while there is one.
-        probe: Option<mpsc::SyncSender<ToHost>>,
+        probe: Option<(mpsc::SyncSender<ToHost>, usize)>,
         /// Ends when the recorder has written all that was queued.
         done: mpsc::Receiver<()>,
     }
@@ -2415,7 +2418,7 @@ mod record {
     fn event(d: &Decision) -> Option<(&'static str, Value)> {
         let mut data = Map::new();
         if let Some(host) = &d.host {
-            data.insert("host".into(), crate::sanitize(host, MAX_HOST).into());
+            data.insert("host".into(), host.clone().into());
         }
         if let Some(port) = d.port {
             data.insert("port".into(), port.into());
@@ -2488,22 +2491,25 @@ mod record {
 
         /// The decisions of the probe phase of `machine` from now on, for its
         /// wall check. The channel ends when the machine stops, and after
-        /// more than [`PROBE_QUEUE`] that wait: some are lost then. `None` if
-        /// the machine has no recorder.
+        /// more than [`MAX_PROBE_DECISIONS`] decisions in all: the wall check keeps
+        /// the ones it reads. `None` if the machine has no recorder.
         pub fn watch_probe(&self, machine: &str) -> Option<mpsc::Receiver<ToHost>> {
             let mut routes = self.routes.lock().expect("routes lock");
             let (probe, decisions) = mpsc::sync_channel(PROBE_QUEUE);
-            routes.get_mut(machine)?.probe = Some(probe);
+            routes.get_mut(machine)?.probe = Some((probe, MAX_PROBE_DECISIONS));
             Some(decisions)
         }
 
         fn to_wall_check(&self, machine: &str, decision: ToHost) {
             let mut routes = self.routes.lock().expect("routes lock");
             if let Some(route) = routes.get_mut(machine)
-                && let Some(probe) = &route.probe
-                && probe.try_send(decision).is_err()
+                && let Some((probe, left)) = &mut route.probe
             {
-                route.probe = None;
+                if *left == 0 || probe.try_send(decision).is_err() {
+                    route.probe = None;
+                } else {
+                    *left -= 1;
+                }
             }
         }
 
@@ -2511,7 +2517,20 @@ mod record {
         /// only queues, and never waits for a machine. Gives the machine and
         /// the id of an allowed decision that cannot be queued: the caller
         /// answers it no.
-        pub fn take(&self, from: u64, message: ToHost) -> Option<(String, u64)> {
+        pub fn take(&self, from: u64, mut message: ToHost) -> Option<(String, u64)> {
+            // Both queues keep a fresh, short string. Truncating in place
+            // would keep the full allocation of a control packet.
+            if let ToHost::Decision {
+                host: Some(host), ..
+            } = &mut message
+            {
+                let mut name = crate::proxy::clean(host, MAX_HOST);
+                if name.len() > MAX_HOST {
+                    name.truncate(name.floor_char_boundary(MAX_HOST - '…'.len_utf8()));
+                    name.push('…');
+                }
+                *host = name.into_boxed_str().into_string();
+            }
             match message {
                 // For the wall check, and never an event. The proxy waits for
                 // no answer to it.
@@ -2863,10 +2882,48 @@ mod record {
         }
 
         #[test]
+        fn a_long_host_is_small_before_it_waits() {
+            let w = World::new();
+            w.open("a");
+            let (tx, rx) = mpsc::sync_channel(1);
+            w.recorders
+                .routes
+                .lock()
+                .unwrap()
+                .get_mut("a")
+                .unwrap()
+                .queue = tx;
+            let mut message = decision(
+                "a",
+                1,
+                false,
+                Kind::Name,
+                (Some(&"x".repeat(60 * 1024)), None, None),
+                Some(Reason::NameNotAllowed),
+            );
+            let decisions = w.recorders.watch_probe("a").unwrap();
+            w.take(1, message.clone());
+            if let ToHost::Decision { probe, .. } = &mut message {
+                *probe = true;
+            }
+            w.take(1, message);
+            let Item::Decision(d) = rx.try_recv().unwrap() else {
+                panic!("expected a decision")
+            };
+            let ToHost::Decision { host, .. } = decisions.try_recv().unwrap() else {
+                panic!("expected a probe")
+            };
+            for name in [d.host.unwrap(), host.unwrap()] {
+                assert!(name.capacity() <= MAX_HOST, "capacity {}", name.capacity());
+                assert_eq!(name, format!("{}…", "x".repeat(MAX_HOST - 3)));
+            }
+        }
+
+        #[test]
         fn a_hostile_host_name_is_escaped_and_cut() {
             let w = World::new();
             w.open("a");
-            let hostile = format!("a\u{1b}[2J\r\0\u{7f}{}", "x".repeat(1000));
+            let hostile = format!("a\n\t\u{1b}[2J\r\0\u{7f}{}", "x".repeat(1000));
             let message = decision(
                 "a",
                 1,
@@ -2878,7 +2935,10 @@ mod record {
             w.take(1, message);
             let events = w.events("a");
             let host = events[0].1["host"].as_str().unwrap();
-            assert!(host.starts_with("a\\u{1b}[2J\\r\\u{0}\\u{7f}xxx"), "{host}");
+            assert!(
+                host.starts_with("a\\n\\t\\u{1b}[2J\\r\\u{0}\\u{7f}xxx"),
+                "{host}"
+            );
             assert!(!host.chars().any(char::is_control), "{host:?}");
             assert!(host.len() <= MAX_HOST + '…'.len_utf8(), "{}", host.len());
         }
@@ -2911,6 +2971,24 @@ mod record {
                 answers,
                 [(1, false), (2, false), (3, false), (4, false), (5, false)]
             );
+        }
+
+        #[test]
+        fn draining_the_probe_does_not_let_its_history_grow_forever() {
+            let w = World::new();
+            w.open("a");
+            let decisions = w.recorders.watch_probe("a").unwrap();
+            for id in 0..=MAX_PROBE_DECISIONS as u64 {
+                let mut message = denied("a", id);
+                if let ToHost::Decision { probe, .. } = &mut message {
+                    *probe = true;
+                }
+                w.take(1, message);
+                if id < MAX_PROBE_DECISIONS as u64 {
+                    decisions.try_recv().unwrap();
+                }
+            }
+            assert_eq!(decisions.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         }
 
         #[test]

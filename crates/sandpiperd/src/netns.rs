@@ -172,11 +172,12 @@ mod machine {
     }
     chain gate {
         type filter hook prerouting priority raw; policy accept;
-        iifname != "sp-0" accept
-        ip saddr != 100.64.0.2 counter name "c_other" drop
+        iifname "sp-0" ip saddr != 100.64.0.2 counter name "c_other" drop
         meta l4proto tcp tcp flags & (syn | ack) == syn limit rate over 200/second burst 400 packets counter name "c_syn" drop
         meta l4proto tcp accept
-        ip daddr 100.64.0.1 udp dport 53 limit rate over 200/second burst 400 packets counter name "c_other" drop
+        iifname "sp-0" ip daddr != 100.64.0.1 udp dport 53 counter name "c_udp" reject
+        udp dport 53 limit rate over 200/second burst 400 packets counter name "c_other" drop
+        iifname != "sp-0" accept
         ip daddr 100.64.0.1 udp dport 53 accept
         meta l4proto udp counter name "c_udp" reject
         meta l4proto icmp counter name "c_icmp" drop
@@ -602,6 +603,42 @@ mod machine {
                 io::ErrorKind::WouldBlock
             );
             assert_eq!(net.counters().unwrap().other, before.other + 1);
+        }
+
+        #[test]
+        #[ignore = "needs root"]
+        fn root_loopback_limits_dns_and_tcp() {
+            let (net, _guest) = net_and_guest();
+            let local = Ipv4Addr::new(127, 0, 0, 2);
+            let client = udp(
+                &net.ns,
+                Ipv4Addr::LOCALHOST,
+                SocketAddrV4::new(local, DNS_PORT),
+            );
+            net.udp.set_read_timeout(Some(WAIT)).unwrap();
+            for _ in 0..10 {
+                client.send(b"question").unwrap();
+                assert_eq!(net.udp.recv_from(&mut [0; 16]).unwrap().0, 8);
+            }
+            let before = net.counters().unwrap();
+            for _ in 0..2000 {
+                client.send(b"x").unwrap();
+            }
+            let target = SocketAddrV4::new(local, TCP_PORT);
+            inside(net.ns.as_fd(), || {
+                for _ in 0..2000 {
+                    match TcpStream::connect_timeout(&target.into(), Duration::from_millis(50)) {
+                        Ok(_) => drop(net.tcp.accept()?),
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            let after = net.counters().unwrap();
+            assert!(after.other > before.other, "DNS flood passed");
+            assert!(after.connections > before.connections, "SYN flood passed");
         }
 
         #[test]

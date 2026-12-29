@@ -14,6 +14,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -60,8 +61,16 @@ const EXIT_GRACE: Duration = Duration::from_millis(500);
 const MAX_STRAY: u32 = 1000;
 /// The most bytes of one line of the proxy's output in the log.
 const MAX_LOG_LINE: usize = 4096;
+/// Even "0.0.0.0/0" takes 12 bytes with quotes and a separator.
+const MAX_DENY_ENTRIES: usize = MAX_MESSAGE / 12;
+
+/// Keep proxy text on one line, including the whitespace sanitize allows.
+pub(crate) fn clean(text: &str, limit: usize) -> String {
+    crate::sanitize(&text.replace('\n', "\\n").replace('\t', "\\t"), limit)
+}
 
 pub struct Config {
+    pub max_machines: usize,
     /// The `sandpiper-proxy` binary.
     pub binary: PathBuf,
     /// The upstream resolver (D24).
@@ -119,6 +128,7 @@ struct Shared {
 struct State {
     /// The running process; `None` while there is none.
     live: Option<Live>,
+    max_machines: usize,
     /// Counts the processes that went live.
     epoch: u64,
     /// Why there is no process.
@@ -134,7 +144,39 @@ struct Live {
     channel: Arc<Channel>,
     /// To the thread that writes, so that no caller waits on the proxy, and
     /// the reader never does.
-    out: mpsc::Sender<Outgoing>,
+    out: mpsc::SyncSender<Outgoing>,
+    pending: Arc<Pending>,
+}
+
+/// Count the large payloads separately, including the one being sent.
+/// The send timeout starts anew for each packet.
+struct Pending {
+    adds: AtomicUsize,
+    max_adds: usize,
+    lists: AtomicUsize,
+}
+
+impl Pending {
+    fn reserve(&self, message: &ToProxy) -> bool {
+        match message {
+            ToProxy::Add { .. } => self.adds.fetch_add(1, Ordering::Relaxed) < self.max_adds,
+            // Two reports in five seconds, an interface refresh, catch-up
+            // and the API listen address.
+            ToProxy::Deny { deny } => {
+                deny.len() <= MAX_DENY_ENTRIES && self.lists.fetch_add(1, Ordering::Relaxed) < 5
+            }
+            _ => true,
+        }
+    }
+
+    fn sent(&self, message: &ToProxy) {
+        let count = match message {
+            ToProxy::Add { .. } => &self.adds,
+            ToProxy::Deny { .. } => &self.lists,
+            _ => return,
+        };
+        count.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A message, and the descriptors that go with it.
@@ -168,9 +210,10 @@ impl Served {
 impl State {
     /// Send to the running process, if there is one.
     fn send(&self, message: ToProxy, sockets: Vec<OwnedFd>) {
-        if let Some(live) = &self.live {
-            // The writer is gone only when the process is ending.
-            let _ = live.out.send((message, sockets));
+        if let Some(live) = &self.live
+            && (!live.pending.reserve(&message) || live.out.try_send((message, sockets)).is_err())
+        {
+            close(&live.channel);
         }
     }
 
@@ -202,6 +245,7 @@ impl Proxy {
     /// that thread.
     pub fn start(cfg: Config, on: impl Fn(Message) + Send + 'static) -> io::Result<Proxy> {
         let Config {
+            max_machines,
             binary,
             resolver,
             deny,
@@ -210,7 +254,15 @@ impl Proxy {
         } = cfg;
         let group = cgroup.clone();
         let launcher = move || launch(&binary, Some(&group));
-        match Self::supervised(resolver, deny, public_address, TIMING, on, launcher) {
+        match Self::supervised(
+            max_machines,
+            resolver,
+            deny,
+            public_address,
+            TIMING,
+            on,
+            launcher,
+        ) {
             Ok(mut proxy) => {
                 proxy.cgroup = Some(cgroup);
                 Ok(proxy)
@@ -234,6 +286,7 @@ impl Proxy {
     fn idle(deny: Vec<Cidr>, down: &'static str, timing: Timing) -> Proxy {
         let state = State {
             live: None,
+            max_machines: 0,
             epoch: 0,
             down,
             deny,
@@ -253,6 +306,7 @@ impl Proxy {
 
     /// Start the thread that runs `launch`, and wait for its first process.
     fn supervised(
+        max_machines: usize,
         resolver: SocketAddrV4,
         deny: Vec<Cidr>,
         public_address: Option<Lookup>,
@@ -261,6 +315,7 @@ impl Proxy {
         launch: impl FnMut() -> io::Result<Launched> + Send + 'static,
     ) -> io::Result<Proxy> {
         let proxy = Self::idle(deny, "the egress proxy is starting", timing);
+        proxy.shared.lock().max_machines = max_machines;
         let shared = Arc::clone(&proxy.shared);
         let (first, started) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -403,6 +458,8 @@ impl Proxy {
     pub fn set_deny(&self, deny: Vec<Cidr>) {
         let mut state = self.shared.lock();
         state.deny.clone_from(&deny);
+        // Deduplication on the host can leave spare capacity.
+        let deny = deny.into_boxed_slice().into_vec();
         state.send(ToProxy::Deny { deny }, Vec::new());
     }
 
@@ -487,10 +544,13 @@ impl Shared {
                         eprintln!("sandpiperd: the egress proxy stopped: {why}{status}");
                     }
                 }
-                Err(e) => match first.take() {
-                    Some(first) => return drop(first.send(Err(e))),
-                    None => eprintln!("sandpiperd: cannot start the egress proxy again: {e}"),
-                },
+                Err(e) => {
+                    let e = io::Error::new(e.kind(), clean(&e.to_string(), MAX_LOG_LINE));
+                    match first.take() {
+                        Some(first) => return drop(first.send(Err(e))),
+                        None => eprintln!("sandpiperd: cannot start the egress proxy again: {e}"),
+                    }
+                }
             }
             if !self.pause(backoff.after(lived, &timing)) {
                 return;
@@ -532,8 +592,17 @@ impl Shared {
         public_address: Option<Lookup>,
         channel: &Arc<Channel>,
     ) -> io::Result<u64> {
-        let (out, messages) = mpsc::channel();
         let mut state = self.lock();
+        // Configure, 1000 strays and deny updates. Per machine: 2048 records,
+        // a fresh 1000 + 10/s for 5 s, and add/activate/remove. At 16 machines
+        // the writer with IDs, 32 adds and six lists takes <9 MiB, and the
+        // record and probe queues with 253-byte names take <13 MiB (22 MiB total).
+        let capacity = state
+            .max_machines
+            .checked_mul(4096)
+            .and_then(|n| n.checked_add(1024))
+            .ok_or_else(|| io::Error::other("too many machines for the proxy queue"))?;
+        let (out, messages) = mpsc::sync_channel(capacity);
         if state.stopping {
             return Err(io::Error::other("the host agent is stopping"));
         }
@@ -547,13 +616,21 @@ impl Shared {
             queue.push(served.add(machine, false)?);
         }
         for message in queue {
-            let _ = out.send(message);
+            out.try_send(message)
+                .map_err(|_| io::Error::other("proxy queue full during restart"))?;
         }
-        write_on_a_thread(Arc::clone(channel), messages)?;
+        let pending = Arc::new(Pending {
+            adds: AtomicUsize::new(state.machines.len()),
+            // One restart and a full round of replacements.
+            max_adds: 2 * state.max_machines,
+            lists: AtomicUsize::new(0),
+        });
+        write_on_a_thread(Arc::clone(channel), messages, Arc::clone(&pending))?;
         state.epoch += 1;
         state.live = Some(Live {
             channel: Arc::clone(channel),
             out,
+            pending,
         });
         Ok(state.epoch)
     }
@@ -561,12 +638,28 @@ impl Shared {
     /// Read what a process says until it ends, or must end. Gives why.
     fn listen(&self, running: &Running, on: &impl Fn(Message)) -> String {
         let mut stray = 0;
+        let mut previous = None;
+        let mut last_report = None;
         loop {
             let body = match running.channel.recv::<ToHost>() {
                 Ok(Some((body, _))) => body,
                 Ok(None) => return "it closed the control channel".into(),
-                Err(e) => return format!("it sent what the host cannot read: {e}"),
+                Err(e) => {
+                    return clean(
+                        &format!("it sent what the host cannot read: {e}"),
+                        MAX_LOG_LINE,
+                    );
+                }
             };
+            // Allow two reports together after a delayed read. The proxy
+            // waits at least 30 seconds between lookups (D18).
+            if matches!(body, ToHost::PublicAddress { .. }) {
+                let now = Instant::now();
+                if previous.is_some_and(|then| now.duration_since(then) < Duration::from_secs(10)) {
+                    return "too many public address reports".into();
+                }
+                previous = last_report.replace(now);
+            }
             match self.take(body) {
                 Taken::ForHost(body) => on(Message {
                     from: running.epoch,
@@ -611,7 +704,8 @@ impl Shared {
             } => {
                 let served = state.machines.contains_key(machine);
                 // The proxy waits for an answer before it connects.
-                if !served && *allowed {
+                // ids::new_id("m") makes "m_" and sixteen hex digits.
+                if !served && *allowed && crate::ids::is_id(machine, "m") {
                     let answer = ToProxy::Recorded {
                         machine: machine.clone(),
                         id: *id,
@@ -732,7 +826,11 @@ fn await_ready(channel: &Channel, timing: &Timing) -> io::Result<()> {
 }
 
 /// Send each message in order. A process that does not take them is ended.
-fn write_on_a_thread(channel: Arc<Channel>, messages: mpsc::Receiver<Outgoing>) -> io::Result<()> {
+fn write_on_a_thread(
+    channel: Arc<Channel>,
+    messages: mpsc::Receiver<Outgoing>,
+    pending: Arc<Pending>,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("proxy-writer".into())
         .spawn(move || {
@@ -744,6 +842,7 @@ fn write_on_a_thread(channel: Arc<Channel>, messages: mpsc::Receiver<Outgoing>) 
                     close(&channel);
                     return;
                 }
+                pending.sent(&message);
             }
         })?;
     Ok(())
@@ -772,9 +871,20 @@ fn end(channel: &Channel, process: Option<Process>) -> String {
     }
     let _ = process.child.kill();
     let status = process.child.wait();
-    // Its pipes are closed now, so these end, with its last lines logged.
+    // Drain both pipes together. A queued descriptor can keep either open
+    // until we return and release the last copy of the control channel.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while process.output.iter().any(|t| !t.is_finished()) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(10)));
+    }
     for output in process.output {
-        let _ = output.join();
+        if output.is_finished() {
+            let _ = output.join();
+        }
     }
     match status {
         Ok(status) => format!(" ({status})"),
@@ -792,10 +902,7 @@ fn forward(src: impl Read + Send + 'static) -> JoinHandle<()> {
 fn copy_lines(mut src: impl Read, mut out: impl FnMut(&str)) {
     let mut line = Vec::new();
     let mut emit = |line: &mut Vec<u8>| {
-        out(&crate::sanitize(
-            &String::from_utf8_lossy(line),
-            MAX_LOG_LINE,
-        ));
+        out(&clean(&String::from_utf8_lossy(line), MAX_LOG_LINE));
         line.clear();
     };
     let mut buf = [0u8; 4096];
@@ -941,6 +1048,7 @@ mod tests {
         let (tx, messages) = mpsc::channel();
         fakes.go.send(()).unwrap();
         let proxy = Proxy::supervised(
+            1,
             "192.0.2.53:53".parse().unwrap(),
             vec![cidr("9.9.9.9")],
             Some(lookup()),
@@ -1266,17 +1374,18 @@ mod tests {
     fn a_thousand_messages_for_unknown_machines_end_the_process() {
         let t = started(timing());
         add(&t, &t.end, "m1", false);
+        let gone = "m_0123456789abcdef";
         // An allowed decision for an unknown machine is answered no, which
         // also shows that the host has read this far.
-        say(&t.end, decision("gone", 1, true));
-        assert_eq!(next(&t.end), recorded("gone", 1, false));
+        say(&t.end, decision(gone, 1, true));
+        assert_eq!(next(&t.end), recorded(gone, 1, false));
         for _ in 0..(MAX_STRAY - 3) {
-            say(&t.end, decision("gone", 2, false));
+            say(&t.end, decision(gone, 2, false));
         }
         // Messages about a served machine do not count.
         say(&t.end, decision("m1", 3, false));
-        say(&t.end, decision("gone", 4, true));
-        assert_eq!(next(&t.end), recorded("gone", 4, false));
+        say(&t.end, decision(gone, 4, true));
+        assert_eq!(next(&t.end), recorded(gone, 4, false));
         t.proxy.set_deny(vec![]);
         assert_eq!(next(&t.end), deny(&[]), "ended too early");
 
@@ -1401,7 +1510,7 @@ mod tests {
             ..timing()
         };
         let resolver = "192.0.2.53:53".parse().unwrap();
-        match Proxy::supervised(resolver, vec![], None, timing, |_| {}, launcher) {
+        match Proxy::supervised(1, resolver, vec![], None, timing, |_| {}, launcher) {
             Ok(_) => panic!("the start did not fail"),
             Err(e) => e.to_string(),
         }
@@ -1441,13 +1550,97 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_writer_cannot_collect_rules_across_machine_replacements() {
+        let t = started(timing());
+        let (tx, rx) = mpsc::sync_channel(10);
+        let mut state = t.proxy.shared.lock();
+        state.live.as_mut().unwrap().out = tx;
+        for _ in 0..3 {
+            state.send(add_message("m1", false), Vec::new());
+        }
+        drop(state);
+        assert_eq!(rx.try_iter().count(), 2);
+        t.fakes.down();
+    }
+
+    #[test]
+    fn a_slow_writer_cannot_hold_a_sixth_deny_update() {
+        let t = started(timing());
+        let (tx, rx) = mpsc::sync_channel(10);
+        t.proxy.shared.lock().live.as_mut().unwrap().out = tx;
+        for _ in 0..6 {
+            t.proxy.set_deny(vec![cidr("1.1.1.1")]);
+        }
+        assert_eq!(rx.try_iter().count(), 5);
+        t.fakes.down();
+    }
+
+    #[test]
+    fn a_long_stray_machine_gets_no_answer() {
+        let t = started(timing());
+        say(&t.end, decision(&"x".repeat(60 * 1024), 1, true));
+        say(&t.end, decision("bad", 3, true));
+        // A plausible stray makes a FIFO barrier for the writer.
+        say(&t.end, decision("m_0123456789abcdef", 2, true));
+        let ToProxy::Recorded { id, .. } = next(&t.end) else {
+            panic!("expected an answer");
+        };
+        assert_eq!(id, 2);
+    }
+
+    #[test]
+    fn repeated_public_addresses_end_the_process() {
+        let t = started(timing());
+        for _ in 0..3 {
+            say(&t.end, ToHost::PublicAddress { address: None });
+        }
+        t.fakes.down();
+        assert_eq!(t.messages.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_stalled_writer_cannot_keep_collecting_answers() {
+        let t = started(timing());
+        let state = t.proxy.shared.lock();
+        let live = state.live.as_ref().unwrap();
+        // Stop the writer at a full socket, with no timeout during the test.
+        set_timeout(&live.channel, libc::SO_SNDTIMEO, Duration::ZERO).unwrap();
+        for id in 0..10000 {
+            state.send(recorded("a", id, true), Vec::new());
+        }
+        drop(state);
+        t.fakes.down();
+    }
+
+    #[test]
+    fn held_output_cannot_delay_restart_forever() {
+        let (channel, _peer) = Channel::pair().unwrap();
+        let (reader, _held) = std::os::unix::net::UnixStream::pair().unwrap();
+        let process = Process {
+            child: Command::new("/bin/true").spawn().unwrap(),
+            cgroup: None,
+            output: [forward(reader), forward(io::empty())],
+        };
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || done.send(end(&channel, Some(process))).unwrap());
+        finished.recv_timeout(SOON).expect("held pipe blocked end");
+    }
+
+    #[test]
+    fn proxy_errors_are_one_short_line() {
+        let e = start_error(|| Err(io::Error::other(format!("bad\n\t\x1b{}", "x".repeat(5000)))));
+        assert!(!e.chars().any(char::is_control));
+        assert!(e.len() < 4200);
+    }
+
+    #[test]
     fn output_lines_are_escaped_and_cut() {
         let long = "x".repeat(MAX_LOG_LINE + 10);
-        let text = format!("one\nred \x1b[31m\r\n{long}\nlast");
+        let text = format!("one\t\nred \x1b[31m\r\n{long}\nlast");
         let mut lines = Vec::new();
         copy_lines(text.as_bytes(), |l| lines.push(l.to_owned()));
         assert_eq!(lines.len(), 5, "{lines:?}");
-        assert_eq!(lines[0], "one");
+        assert_eq!(lines[0], "one\\t");
         assert_eq!(lines[1], "red \\u{1b}[31m\\r");
         assert_eq!(lines[2].len(), MAX_LOG_LINE);
         assert_eq!(lines[3], "x".repeat(10));
