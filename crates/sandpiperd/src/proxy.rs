@@ -61,6 +61,11 @@ const MAX_STRAY: u32 = 1000;
 /// The most bytes of one line of the proxy's output in the log.
 const MAX_LOG_LINE: usize = 4096;
 
+/// Keep proxy text on one line, including the whitespace sanitize allows.
+pub(crate) fn clean(text: &str, limit: usize) -> String {
+    crate::sanitize(&text.replace('\n', "\\n").replace('\t', "\\t"), limit)
+}
+
 pub struct Config {
     /// The `sandpiper-proxy` binary.
     pub binary: PathBuf,
@@ -487,10 +492,13 @@ impl Shared {
                         eprintln!("sandpiperd: the egress proxy stopped: {why}{status}");
                     }
                 }
-                Err(e) => match first.take() {
-                    Some(first) => return drop(first.send(Err(e))),
-                    None => eprintln!("sandpiperd: cannot start the egress proxy again: {e}"),
-                },
+                Err(e) => {
+                    let e = io::Error::new(e.kind(), clean(&e.to_string(), MAX_LOG_LINE));
+                    match first.take() {
+                        Some(first) => return drop(first.send(Err(e))),
+                        None => eprintln!("sandpiperd: cannot start the egress proxy again: {e}"),
+                    }
+                }
             }
             if !self.pause(backoff.after(lived, &timing)) {
                 return;
@@ -565,7 +573,12 @@ impl Shared {
             let body = match running.channel.recv::<ToHost>() {
                 Ok(Some((body, _))) => body,
                 Ok(None) => return "it closed the control channel".into(),
-                Err(e) => return format!("it sent what the host cannot read: {e}"),
+                Err(e) => {
+                    return clean(
+                        &format!("it sent what the host cannot read: {e}"),
+                        MAX_LOG_LINE,
+                    );
+                }
             };
             match self.take(body) {
                 Taken::ForHost(body) => on(Message {
@@ -803,10 +816,7 @@ fn forward(src: impl Read + Send + 'static) -> JoinHandle<()> {
 fn copy_lines(mut src: impl Read, mut out: impl FnMut(&str)) {
     let mut line = Vec::new();
     let mut emit = |line: &mut Vec<u8>| {
-        out(&crate::sanitize(
-            &String::from_utf8_lossy(line),
-            MAX_LOG_LINE,
-        ));
+        out(&clean(&String::from_utf8_lossy(line), MAX_LOG_LINE));
         line.clear();
     };
     let mut buf = [0u8; 4096];
@@ -1466,13 +1476,20 @@ mod tests {
     }
 
     #[test]
+    fn proxy_errors_are_one_short_line() {
+        let e = start_error(|| Err(io::Error::other(format!("bad\n\t\x1b{}", "x".repeat(5000)))));
+        assert!(!e.chars().any(char::is_control));
+        assert!(e.len() < 4200);
+    }
+
+    #[test]
     fn output_lines_are_escaped_and_cut() {
         let long = "x".repeat(MAX_LOG_LINE + 10);
-        let text = format!("one\nred \x1b[31m\r\n{long}\nlast");
+        let text = format!("one\t\nred \x1b[31m\r\n{long}\nlast");
         let mut lines = Vec::new();
         copy_lines(text.as_bytes(), |l| lines.push(l.to_owned()));
         assert_eq!(lines.len(), 5, "{lines:?}");
-        assert_eq!(lines[0], "one");
+        assert_eq!(lines[0], "one\\t");
         assert_eq!(lines[1], "red \\u{1b}[31m\\r");
         assert_eq!(lines[2].len(), MAX_LOG_LINE);
         assert_eq!(lines[3], "x".repeat(10));

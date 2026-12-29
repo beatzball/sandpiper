@@ -2415,7 +2415,7 @@ mod record {
     fn event(d: &Decision) -> Option<(&'static str, Value)> {
         let mut data = Map::new();
         if let Some(host) = &d.host {
-            data.insert("host".into(), crate::sanitize(host, MAX_HOST).into());
+            data.insert("host".into(), crate::proxy::clean(host, MAX_HOST).into());
         }
         if let Some(port) = d.port {
             data.insert("port".into(), port.into());
@@ -2866,7 +2866,7 @@ mod record {
         fn a_hostile_host_name_is_escaped_and_cut() {
             let w = World::new();
             w.open("a");
-            let hostile = format!("a\u{1b}[2J\r\0\u{7f}{}", "x".repeat(1000));
+            let hostile = format!("a\n\t\u{1b}[2J\r\0\u{7f}{}", "x".repeat(1000));
             let message = decision(
                 "a",
                 1,
@@ -2878,7 +2878,10 @@ mod record {
             w.take(1, message);
             let events = w.events("a");
             let host = events[0].1["host"].as_str().unwrap();
-            assert!(host.starts_with("a\\u{1b}[2J\\r\\u{0}\\u{7f}xxx"), "{host}");
+            assert!(
+                host.starts_with("a\\n\\t\\u{1b}[2J\\r\\u{0}\\u{7f}xxx"),
+                "{host}"
+            );
             assert!(!host.chars().any(char::is_control), "{host:?}");
             assert!(host.len() <= MAX_HOST + '…'.len_utf8(), "{}", host.len());
         }
