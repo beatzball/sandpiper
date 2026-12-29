@@ -649,6 +649,7 @@ impl Manager {
             None => Proxy::without_resolver(),
             Some(resolver) => Proxy::start(
                 crate::proxy::Config {
+                    max_machines: self.cfg.max_machines,
                     binary: self.cfg.proxy.clone(),
                     resolver,
                     deny: given.clone(),
