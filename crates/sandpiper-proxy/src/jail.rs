@@ -319,6 +319,11 @@ fn filter() -> Vec<libc::sock_filter> {
                     mask: TYPE,
                     values: &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32],
                 },
+                Arg {
+                    index: 2,
+                    mask: ANY_BIT,
+                    values: &[0, libc::IPPROTO_TCP as u32, libc::IPPROTO_UDP as u32],
+                },
             ],
         )
         .allow_if(
@@ -344,7 +349,7 @@ type Call = (&'static str, fn() -> bool);
 /// Calls that must fail in the jail. Each gives true when the call works.
 /// They run in this order, and `exec` is last: if it works, this process is
 /// `/bin/false`, which exits 1.
-const CALLS: [Call; 9] = [
+const CALLS: [Call; 10] = [
     ("host-files", || opens(c"/etc/passwd")),
     ("fork", forks),
     // SAFETY: PTRACE_TRACEME takes no pointers.
@@ -355,6 +360,9 @@ const CALLS: [Call; 9] = [
     ("open", || opens(c"/")),
     ("raw-socket", || {
         makes_socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP)
+    }),
+    ("mptcp", || {
+        makes_socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_MPTCP)
     }),
     ("packet-socket", || {
         makes_socket(libc::AF_PACKET, libc::SOCK_RAW, 0)
@@ -608,6 +616,34 @@ mod tests {
 
             assert!(!opens(c"/"));
             assert!(!makes_socket(libc::AF_UNIX, libc::SOCK_STREAM, 0));
+            for (kind, protocol) in [
+                (libc::SOCK_STREAM, 0),
+                (libc::SOCK_STREAM, libc::IPPROTO_TCP),
+                (libc::SOCK_DGRAM, 0),
+                (libc::SOCK_DGRAM, libc::IPPROTO_UDP),
+            ] {
+                assert!(makes_socket(
+                    libc::AF_INET,
+                    kind | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    protocol
+                ));
+            }
+            for (kind, protocol) in [
+                (libc::SOCK_DGRAM, libc::IPPROTO_ICMP),
+                (libc::SOCK_STREAM, libc::IPPROTO_SCTP),
+                (libc::SOCK_DGRAM, 115), // L2TP
+                (libc::SOCK_STREAM, libc::IPPROTO_MPTCP),
+                (libc::SOCK_STREAM, i32::MIN | libc::IPPROTO_TCP),
+            ] {
+                // SAFETY: socket takes no pointers.
+                let fd = unsafe { libc::socket(libc::AF_INET, kind, protocol) };
+                assert_eq!(fd, -1, "protocol {protocol}");
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EPERM),
+                    "protocol {protocol}"
+                );
+            }
             let e = std::fs::File::open("/etc/passwd").unwrap_err();
             assert_eq!(e.raw_os_error(), Some(libc::EPERM));
         })
