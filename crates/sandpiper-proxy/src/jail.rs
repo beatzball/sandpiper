@@ -46,6 +46,10 @@ fn confine(keep: Option<RawFd>) -> io::Result<()> {
     empty_root()?;
     limit_resources()?;
     drop_privileges().map_err(|e| context("drop privileges", e))?;
+    // A uid change resets dumpability. A piped core_pattern ignores RLIMIT_CORE.
+    // SAFETY: prctl with integer arguments.
+    os(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })
+        .map_err(|e| context("disable core dumps", e))?;
     // The change of uid cleared the death signal.
     die_with(parent)
 }
